@@ -26,6 +26,10 @@ func (n *NoopTracker) SetCapacity(name corev1.ResourceName, q resource.Quantity)
 func (n *NoopTracker) SetRequested(name corev1.ResourceName, q resource.Quantity) {
 }
 
+// Reserve implements [Tracker].
+func (n *NoopTracker) Reserve(name corev1.ResourceName, q resource.Quantity) {
+}
+
 // IncEvicted implements [Tracker].
 func (n *NoopTracker) IncEvicted() {
 }

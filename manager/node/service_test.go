@@ -2,7 +2,12 @@ package node
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -614,4 +619,79 @@ func withFailedContainer(migration *v1.Migration, containerName string) *v1.Migr
 		status.Condition.Phase = v1.MigrationPhaseFailed
 	})
 	return migration
+}
+
+func TestRestoreCapacityBurst(t *testing.T) {
+	const restores = 5
+	for name, tc := range map[string]struct {
+		reservationTTL time.Duration
+		allowed        int
+	}{
+		// 6Gi used, 1.5Gi per restore and a limit of 10Gi: only two restores
+		// fit, but without reservations every request sees the same usage.
+		"without reservations": {reservationTTL: 0, allowed: restores},
+		"with reservations":    {reservationTTL: 15 * time.Second, allowed: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			memInfo := filepath.Join(t.TempDir(), "meminfo")
+			assert.NoError(t, os.WriteFile(memInfo, []byte(
+				"MemTotal:       10485760 kB\n"+
+					"MemFree:         1048576 kB\n"+
+					"MemAvailable:    4194304 kB\n"), 0o644))
+
+			scheme := runtime.NewScheme()
+			assert.NoError(t, corev1.AddToScheme(scheme))
+			assert.NoError(t, v1.AddToScheme(scheme))
+			node := newNode("node", corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("8"),
+				corev1.ResourceMemory: resource.MustParse("10Gi"),
+			})
+			objs := []client.Object{node}
+			for i := range restores {
+				pod := newPod("app", corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("10m"),
+					corev1.ResourceMemory: resource.MustParse("512Mi"),
+				})
+				pod.Name = fmt.Sprintf("app%d", i)
+				objs = append(objs, pod)
+			}
+			kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+			reg := prometheus.NewRegistry()
+			cap := capacity.NewSystemMemoryTracker(reg, "node",
+				capacity.CPUThreshold(1.0),
+				capacity.MemoryThreshold(1.0),
+				capacity.ReservationTTL(tc.reservationTTL),
+				capacity.MemInfoPath(memInfo),
+			)
+			cap.SetCapacity(corev1.ResourceCPU, resource.MustParse("8"))
+			ns := &nodeService{
+				kube:     kube,
+				nodeName: node.Name,
+				log:      slog.Default(),
+				cap:      cap,
+			}
+
+			var wg sync.WaitGroup
+			var allowed atomic.Int32
+			for i := range restores {
+				wg.Go(func() {
+					resp, err := ns.RestoreCapacity(t.Context(), &nodev1.RestoreCapacityRequest{
+						PodInfo: &nodev1.PodInfo{
+							Name:          fmt.Sprintf("app%d", i),
+							Namespace:     "default",
+							ContainerName: "app",
+						},
+						CheckpointMemoryBytes: 1536 << 20,
+					})
+					assert.NoError(t, err)
+					if resp.Allowed {
+						allowed.Add(1)
+					}
+				})
+			}
+			wg.Wait()
+			assert.Equal(t, tc.allowed, int(allowed.Load()))
+			assert.Equal(t, float64(restores-tc.allowed), evictionCount(t, reg))
+		})
+	}
 }

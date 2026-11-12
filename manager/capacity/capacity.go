@@ -31,6 +31,9 @@ type Tracker interface {
 	Requested(name corev1.ResourceName) resource.Quantity
 	SetCapacity(name corev1.ResourceName, q resource.Quantity)
 	SetRequested(name corev1.ResourceName, q resource.Quantity)
+	// Reserve marks q as requested by a restore that has been admitted but
+	// might not be reflected in Requested yet.
+	Reserve(name corev1.ResourceName, q resource.Quantity)
 	Threshold(name corev1.ResourceName) float64
 	IncEvicted()
 	UseCheckpointMemory() bool
@@ -82,6 +85,10 @@ func (c *NodeTracker) SetRequested(name corev1.ResourceName, q resource.Quantity
 	c.requested[name] = q
 }
 
+// Reserve is a no-op as the requested resources are based on pod requests,
+// which already include pods that are being restored.
+func (c *NodeTracker) Reserve(name corev1.ResourceName, q resource.Quantity) {}
+
 func (c *NodeTracker) IncEvicted() {
 	c.metrics.evicted.With(prometheus.Labels{labelNode: c.name}).Inc()
 }
@@ -109,6 +116,8 @@ func (c *NodeTracker) metricLabels(resource string) prometheus.Labels {
 type TrackerConfig struct {
 	cpuThreshold    float64
 	memoryThreshold float64
+	reservationTTL  time.Duration
+	memInfoPath     string
 }
 
 type TrackerOption func(cfg *TrackerConfig)
@@ -122,6 +131,23 @@ func CPUThreshold(threshold float64) TrackerOption {
 func MemoryThreshold(threshold float64) TrackerOption {
 	return func(cfg *TrackerConfig) {
 		cfg.memoryThreshold = threshold
+	}
+}
+
+// ReservationTTL sets how long the memory of an admitted restore is added to
+// the requested memory before it is expected to show up in the system memory
+// usage. Only used by the [SystemMemoryTracker].
+func ReservationTTL(ttl time.Duration) TrackerOption {
+	return func(cfg *TrackerConfig) {
+		cfg.reservationTTL = ttl
+	}
+}
+
+// MemInfoPath overrides the path of the meminfo file. Only used by the
+// [SystemMemoryTracker].
+func MemInfoPath(path string) TrackerOption {
+	return func(cfg *TrackerConfig) {
+		cfg.memInfoPath = path
 	}
 }
 

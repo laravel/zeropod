@@ -242,6 +242,7 @@ type nodeService struct {
 	cap                    capacity.Tracker
 	evicted                evictedPods
 	denyDeletionRestore    bool
+	admitMu                sync.Mutex
 }
 
 // evictedPods keeps track of pods that have been evicted by this node. This is
@@ -324,7 +325,7 @@ func (ns *nodeService) RestoreCapacity(ctx context.Context, req *nodev1.RestoreC
 	}
 
 	log.Debug("container resources", "cpu", res.Cpu(), "mem", res.Memory(), "use_checkpoint_memory", ns.cap.UseCheckpointMemory())
-	if ns.hasCapacity(res) {
+	if ns.admitRestore(res) {
 		log.Debug("node has enough capacity to restore",
 			"cpu", ns.cap.Capacity(corev1.ResourceCPU),
 			"mem", ns.cap.Capacity(corev1.ResourceMemory),
@@ -419,6 +420,18 @@ func getContainerResources(pod *corev1.Pod, containerName string) (corev1.Resour
 		return nil, fmt.Errorf("checking initial requests: %w", err)
 	}
 	return res, nil
+}
+
+// admitRestore checks if the node has capacity for res and if so, reserves
+// the memory of the restore.
+func (ns *nodeService) admitRestore(res corev1.ResourceList) bool {
+	ns.admitMu.Lock()
+	defer ns.admitMu.Unlock()
+	if !ns.hasCapacity(res) {
+		return false
+	}
+	ns.cap.Reserve(corev1.ResourceMemory, *res.Memory())
+	return true
 }
 
 func (ns *nodeService) hasCapacity(res corev1.ResourceList) bool {
