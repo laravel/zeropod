@@ -175,20 +175,17 @@ func (w *wrapper) Create(ctx context.Context, r *taskAPI.CreateTaskRequest) (_ *
 			}
 		}
 		zeropodContainer.SetSkipStart(skipStart)
-	}
 
-	resp, err := w.service.Create(ctx, r)
-	if err != nil {
-		return nil, err
-	}
-
-	if cfg.AnyMigrationEnabled() && !cfg.DisableMigrateData {
-		if err := zshim.MoveImageToUpperDir(r.Checkpoint, r.Rootfs); err != nil {
-			log.G(ctx).Errorf("restoring container data: %s", err)
+		if !cfg.DisableMigrateData {
+			if err := zshim.MoveImageToUpperDir(r.Checkpoint, r.Rootfs); err != nil {
+				log.G(ctx).WithError(err).Error("restoring container data failed, creating container from scratch")
+				r.Checkpoint = ""
+				zeropodContainer.SetSkipStart(false)
+			}
 		}
 	}
 
-	return resp, nil
+	return w.service.Create(ctx, r)
 }
 
 func (w *wrapper) Start(ctx context.Context, r *taskAPI.StartRequest) (*taskAPI.StartResponse, error) {
