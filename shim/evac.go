@@ -7,10 +7,12 @@ import (
 	"io"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/containerd/containerd/api/types"
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/process"
 	runcC "github.com/containerd/go-runc"
 	"github.com/containerd/log"
@@ -18,7 +20,6 @@ import (
 	"github.com/laravel/zeropod/activator"
 	nodev1 "github.com/laravel/zeropod/api/node/v1"
 	v1 "github.com/laravel/zeropod/api/shim/v1"
-	"github.com/prometheus/procfs"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -260,16 +261,16 @@ func (c *Container) prepareMigrateData(ctx context.Context) {
 	// for now we allow this to fail and continue with the migration since
 	// it could be unreliable and is not strictly required to migrate
 	// (although this depends on the application).
-	if err := moveUpperDirToImage(c.ID()); err != nil {
+	if err := moveUpperDirToImage(c.ID(), c.rootfs); err != nil {
 		log.G(ctx).Errorf("adding container data to image: %s", err)
 	}
 }
 
-// moveUpperDirToImage finds the overlayfs upper directory of the container and
-// moves it to the snapshot upper dir to be transferred by the evac. Only call
-// this once the container is either stopped or frozen.
-func moveUpperDirToImage(containerID string) error {
-	upper, err := findUpperDir(containerID)
+// moveUpperDirToImage finds the upper directory of the container and moves it
+// to the snapshot upper dir to be transferred by the evac. Only call this once
+// the container is either stopped or frozen.
+func moveUpperDirToImage(containerID string, rootfs []*types.Mount) error {
+	upper, err := upperDir(rootfs)
 	if err != nil {
 		return fmt.Errorf("finding upper storage dir: %w", err)
 	}
@@ -282,8 +283,8 @@ func moveUpperDirToImage(containerID string) error {
 }
 
 // MoveImageToUpperDir does the same as moveUpperDirToImage but in reverse
-func MoveImageToUpperDir(containerID, imageDir string) error {
-	upper, err := findUpperDir(containerID)
+func MoveImageToUpperDir(imageDir string, rootfs []*types.Mount) error {
+	upper, err := upperDir(rootfs)
 	if err != nil {
 		return fmt.Errorf("finding upper storage dir: %w", err)
 	}
@@ -305,31 +306,37 @@ func renameAllSubDirs(from, to string) error {
 	return errors.Join(errs...)
 }
 
-func findUpperDir(containerID string) (string, error) {
-	p, err := procfs.NewFS("/proc")
-	if err != nil {
-		return "", fmt.Errorf("new procfs: %w", err)
+// upperDir returns the writable directory of the container from the rootfs
+// mounts returned by the snapshotter.
+func upperDir(rootfs []*types.Mount) (string, error) {
+	if len(rootfs) == 0 {
+		return "", errors.New("no rootfs mounts")
 	}
-
-	proc, err := p.Self()
-	if err != nil {
-		return "", fmt.Errorf("getting process info: %w", err)
-	}
-
-	mountInfo, err := proc.MountInfo()
-	if err != nil {
-		return "", fmt.Errorf("getting mount info: %w", err)
-	}
-
-	for _, mount := range mountInfo {
-		if strings.Contains(mount.MountPoint, containerID) {
-			if v, ok := mount.SuperOptions["upperdir"]; ok {
-				return v, nil
+	m := rootfs[len(rootfs)-1]
+	var dir string
+	switch path.Base(m.Type) {
+	case "overlay":
+		for _, opt := range m.Options {
+			if v, ok := strings.CutPrefix(opt, "upperdir="); ok {
+				dir = v
 			}
 		}
+		if dir == "" {
+			return "", errors.New("overlay rootfs mount has no upperdir option")
+		}
+	case "bind":
+		if len(rootfs) != 1 {
+			return "", fmt.Errorf("unsupported bind rootfs with %d mounts", len(rootfs))
+		}
+		dir = m.Source
+	default:
+		return "", fmt.Errorf("unsupported rootfs mount type %q", m.Type)
 	}
-
-	return "", fmt.Errorf("upper dir not found for container %s", containerID)
+	// templated paths are only resolved when mounting
+	if strings.Contains(dir, "{{") {
+		return "", fmt.Errorf("unsupported templated upper dir %q", dir)
+	}
+	return dir, nil
 }
 
 func (c *Container) startConnectionDrain() {

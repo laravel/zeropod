@@ -15,6 +15,7 @@ import (
 	"time"
 
 	taskAPI "github.com/containerd/containerd/api/runtime/task/v3"
+	"github.com/containerd/containerd/api/types"
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/process"
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/runc"
 	"github.com/containerd/containerd/v2/pkg/stdio"
@@ -43,6 +44,7 @@ type Container struct {
 	context          context.Context
 	id               string
 	createOpts       *anypb.Any
+	rootfs           []*types.Mount
 	activator        activator.Activator
 	cfg              *v1.Config
 	initialProcess   process.Process
@@ -96,6 +98,7 @@ func New(ctx context.Context, cfg *v1.Config, r *taskAPI.CreateTaskRequest, pt s
 	c := &Container{
 		id:                r.ID,
 		createOpts:        r.Options,
+		rootfs:            r.Rootfs,
 		context:           ctx,
 		platform:          pt,
 		cfg:               cfg,

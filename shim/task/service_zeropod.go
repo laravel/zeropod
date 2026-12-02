@@ -183,7 +183,7 @@ func (w *wrapper) Create(ctx context.Context, r *taskAPI.CreateTaskRequest) (_ *
 	}
 
 	if cfg.AnyMigrationEnabled() && !cfg.DisableMigrateData {
-		if err := zshim.MoveImageToUpperDir(r.ID, r.Checkpoint); err != nil {
+		if err := zshim.MoveImageToUpperDir(r.Checkpoint, r.Rootfs); err != nil {
 			log.G(ctx).Errorf("restoring container data: %s", err)
 		}
 	}
