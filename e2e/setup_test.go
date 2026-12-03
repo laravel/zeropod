@@ -471,6 +471,8 @@ func addContainer(name, image string, command []string, args []string, ports ...
 			Image:   image,
 			Args:    args,
 			Command: command,
+			// always disable MPTCP since criu does not support it
+			Env: []corev1.EnvVar{{Name: "GODEBUG", Value: "multipathtcp=0"}},
 		}
 		for _, port := range ports {
 			container.Ports = append(container.Ports, corev1.ContainerPort{ContainerPort: int32(port)})
