@@ -1,0 +1,38 @@
+# RBAC can't scope pod writes of the zeropod-node service account, so this
+# policy narrows them down at admission time: pods may only be updated, resized
+# or deleted if they use the zeropod runtime class and are running on the same
+# node as the manager.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: zeropod-pod-updates
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE", "DELETE"]
+        resources: ["pods", "pods/resize"]
+  matchConditions:
+    - name: zeropod-node-service-account
+      expression: request.userInfo.username == 'system:serviceaccount:zeropod-system:zeropod-node'
+  variables:
+    - name: pod
+      expression: "request.operation == 'DELETE' ? oldObject : object"
+  validations:
+    - expression: >-
+        variables.pod.spec.?runtimeClassName.orValue('') == 'zeropod'
+      message: zeropod-node may only modify pods with runtimeClassName zeropod
+    - expression: >-
+        variables.pod.spec.?nodeName.orValue('') in
+        request.userInfo.?extra[?'authentication.kubernetes.io/node-name'].orValue([])
+      message: zeropod-node may only modify pods on the node it is running on
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: zeropod-pod-updates
+spec:
+  policyName: zeropod-pod-updates
+  validationActions: [Deny]

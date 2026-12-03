@@ -23,6 +23,7 @@ import (
 	"github.com/laravel/zeropod/manager"
 	"github.com/laravel/zeropod/manager/capacity"
 	"github.com/laravel/zeropod/manager/image"
+	"github.com/laravel/zeropod/manager/nodekey"
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -117,15 +118,38 @@ func NewServer(addr string, kube client.Client, log *slog.Logger, opts ...Server
 		return nil, fmt.Errorf("could not find node name, env NODE_NAME is not set")
 	}
 
-	tlsConfig, err := initTLS(host)
+	tlsConfig, pin, err := initTLS(host)
 	if err != nil {
 		return nil, fmt.Errorf("initializing TLS certificates: %w", err)
 	}
 
-	imageService, err := image.NewImageService(log, tlsConfig, nodeName, addr)
+	ns := &nodeService{
+		kube:          kube,
+		log:           log.With("node", nodeName),
+		host:          host,
+		nodeName:      nodeName,
+		tlsConfig:     tlsConfig,
+		imageClient:   image.NewClient(tlsConfig),
+		pageServerTLS: true,
+		timeouts:      DefaultTimeouts,
+		cap:           capacity.NewNoopTracker(),
+	}
+	for _, opt := range opts {
+		opt(ns)
+	}
+
+	publishCtx, cancel := context.WithTimeout(context.Background(), publishTimeout)
+	defer cancel()
+	if err := nodekey.Publish(publishCtx, kube, nodeName, pin); err != nil {
+		return nil, fmt.Errorf("publishing node key: %w", err)
+	}
+	log.Info("published node key", "pin", pin)
+
+	imageService, err := image.NewImageService(log, tlsConfig, nodeName, addr, ns.authorizeMigrationPeer)
 	if err != nil {
 		return nil, fmt.Errorf("creating image service: %w", err)
 	}
+	ns.imageServicePort = imageService.Port()
 
 	unixListener, err := setupUnixListener()
 	if err != nil {
@@ -137,33 +161,16 @@ func NewServer(addr string, kube client.Client, log *slog.Logger, opts ...Server
 		return nil, fmt.Errorf("failed to create ttrpc server: %w", err)
 	}
 
-	liveMigrationSupported := true
+	ns.liveMigrationSupported = true
 	if err := checkLazyPages(); err != nil {
 		log.Warn("lazy pages check failed", "error", err)
-		liveMigrationSupported = false
-	}
-
-	ns := &nodeService{
-		kube:                   kube,
-		log:                    log.With("node", nodeName),
-		host:                   host,
-		nodeName:               nodeName,
-		tlsConfig:              tlsConfig,
-		imageClient:            image.NewClient(tlsConfig),
-		imageServicePort:       imageService.Port(),
-		pageServerTLS:          true,
-		liveMigrationSupported: liveMigrationSupported,
-		timeouts:               DefaultTimeouts,
-		cap:                    capacity.NewNoopTracker(),
-	}
-	for _, opt := range opts {
-		opt(ns)
+		ns.liveMigrationSupported = false
 	}
 	nodev1.RegisterNodeService(s, ns)
 
 	log.Info("new node server",
 		"name", nodeName,
-		"live_migration_supported", liveMigrationSupported,
+		"live_migration_supported", ns.liveMigrationSupported,
 		"deny_deletion_restore", ns.denyDeletionRestore,
 		"capacity_tracker", reflect.TypeOf(ns.cap).String(),
 		"eviction_threshold_cpu", ns.cap.Threshold(corev1.ResourceCPU),
@@ -540,10 +547,19 @@ func (ns *nodeService) Restore(ctx context.Context, req *nodev1.RestoreRequest) 
 
 	log.Info("done waiting for migration servers", "container_name", req.PodInfo.ContainerName)
 
+	// the image and page servers have to present the key published by the
+	// source node.
+	sourcePin, err := nodekey.Get(ctx, ns.kube, migration.Spec.SourceNode)
+	if err != nil {
+		_ = ns.setMigrationFailed(ctx, migration, req.PodInfo.ContainerName)
+		log.Error("getting key of source node", "error", err)
+		return nil, fmt.Errorf("getting key of source node: %w", err)
+	}
+
 	if !ns.local(container.ImageServer.Host) {
 		log.Info("pulling image as it's not local",
 			"remote_host", container.ImageServer.Host, "remote_port", container.ImageServer.Port)
-		pullStats, err := ns.imageClient.Pull(ctx, container.ImageServer.Address(),
+		pullStats, err := ns.imageClient.Pull(ctx, container.ImageServer.Address(), sourcePin,
 			container.ID, nodev1.ImagePath(container.ID))
 		if err != nil {
 			log.Error("pulling image", "error", err)
@@ -572,6 +588,7 @@ func (ns *nodeService) Restore(ctx context.Context, req *nodev1.RestoreRequest) 
 			Address:        container.PageServer.Host,
 			Port:           int32(container.PageServer.Port),
 			CheckpointPath: nodev1.SnapshotPath(req.MigrationInfo.ImageId),
+			PeerPin:        sourcePin,
 		}); err != nil {
 			return nil, fmt.Errorf("unable to start lazy pages daemon: %w", err)
 		}
@@ -808,6 +825,9 @@ func (ns *nodeService) Evac(ctx context.Context, req *nodev1.EvacRequest) (*node
 			tlsConfig = nil
 		}
 		psp := newPageServerProxy("0.0.0.0:0", nodev1.LazyPagesSocket(req.MigrationInfo.ImageId), tlsConfig, nil, log)
+		psp.authorize = func(ctx context.Context, peerPin string) error {
+			return ns.authorizeMigrationPeer(ctx, peerPin, req.MigrationInfo.ImageId)
+		}
 		pspContext, cancel := context.WithTimeout(context.Background(), ns.timeouts.PagesTransfer)
 		if err := psp.Start(pspContext); err != nil {
 			log.Error("page server src proxy", "error", err)

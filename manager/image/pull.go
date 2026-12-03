@@ -11,6 +11,7 @@ import (
 	"time"
 
 	nodev1 "github.com/laravel/zeropod/api/node/v1"
+	"github.com/laravel/zeropod/manager/nodekey"
 	"github.com/mholt/archives"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -31,11 +32,13 @@ type PullStats struct {
 }
 
 // Pull pulls the image with imageID from the image service at addr and
-// extracts it into dst.
-func (c *Client) Pull(ctx context.Context, addr, imageID, dst string) (PullStats, error) {
+// extracts it into dst. The image service has to present a certificate with a
+// key matching peerPin.
+func (c *Client) Pull(ctx context.Context, addr, peerPin, imageID, dst string) (PullStats, error) {
 	stats := PullStats{}
 	beforePull := time.Now()
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(credentials.NewTLS(c.tlsConfig)))
+	tlsConfig := nodekey.VerifyPeer(c.tlsConfig, peerPin)
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
 	if err != nil {
 		return stats, fmt.Errorf("creating image service client: %w", err)
 	}

@@ -10,6 +10,8 @@ import (
 	"math/big"
 	"net"
 	"time"
+
+	"github.com/laravel/zeropod/manager/nodekey"
 )
 
 func GenCert(caCert *x509.Certificate, caKey ed25519.PrivateKey, ipAddresses ...net.IP) (tls.Certificate, error) {
@@ -60,24 +62,30 @@ func GenCert(caCert *x509.Certificate, caKey ed25519.PrivateKey, ipAddresses ...
 	return tls.Certificate{Certificate: [][]byte{derBytes}, PrivateKey: priv}, nil
 }
 
-func initTLS(host string) (*tls.Config, error) {
+// initTLS generates our certificate and returns the TLS config along with the
+// pin of the certificate key.
+func initTLS(host string) (*tls.Config, string, error) {
 	caCert, err := tls.LoadX509KeyPair(caCertFile, caKeyFile)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	ca, err := x509.ParseCertificate(caCert.Certificate[0])
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	cert, err := GenCert(ca, caCert.PrivateKey.(ed25519.PrivateKey), net.ParseIP(host))
 	if err != nil {
-		return nil, err
+		return nil, "", err
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return nil, "", err
 	}
 
 	caCertPool := x509.NewCertPool()
 	caCertPool.AddCert(ca)
-	return ServerTLSConfig(caCertPool, cert), nil
+	return ServerTLSConfig(caCertPool, cert), nodekey.Pin(leaf), nil
 }
 
 // ServerTLSConfig returns the mTLS config used by the node services, both as
