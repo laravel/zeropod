@@ -119,7 +119,7 @@ const file_image_proto_rawDesc = "" +
 	"\x10PullImageRequest\x12\x19\n" +
 	"\bimage_id\x18\x01 \x01(\tR\aimageId2X\n" +
 	"\fImageService\x12H\n" +
-	"\tPullImage\x12!.zeropod.node.v1.PullImageRequest\x1a\x16.zeropod.node.v1.Image0\x01B,Z*github.com/laravel/zeropod/api/node/v1/;v1b\x06proto3"
+	"\tPullImage\x12!.zeropod.node.v1.PullImageRequest\x1a\x16.zeropod.node.v1.Image0\x01B-Z+github.com/laravel/zeropod/api/image/v1/;v1b\x06proto3"
 
 var (
 	file_image_proto_rawDescOnce sync.Once
