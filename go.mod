@@ -1,6 +1,6 @@
 module github.com/laravel/zeropod
 
-go 1.26.3
+go 1.27
 
 require (
 	github.com/checkpoint-restore/go-criu/v8 v8.4.0

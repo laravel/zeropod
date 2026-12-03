@@ -1,4 +1,4 @@
-FROM golang:1.26 AS gomod
+FROM golang:1.27 AS gomod
 
 WORKDIR /app
 ADD go.* /app
