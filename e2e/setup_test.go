@@ -453,7 +453,7 @@ func disableDataMigration() podOption {
 	})
 }
 
-const agnHostImage = "registry.k8s.io/e2e-test-images/agnhost:2.39"
+const agnHostImage = "registry.k8s.io/e2e-test-images/agnhost:2.61"
 
 func agnContainer(name string, port int) podOption {
 	return addContainer(
