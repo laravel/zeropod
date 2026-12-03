@@ -22,7 +22,6 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -352,8 +351,8 @@ func TestEnsureTLSCAConcurrentUpdate(t *testing.T) {
 	_, ed, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	client := fake.NewClientset(&corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: caSecretName, Namespace: namespace, ResourceVersion: "1"},
-		Data:       testCAData(t, ed, time.Now().Add(time.Hour)),
+		Name: caSecretName, Namespace: namespace, ResourceVersion: "1",
+		Data: testCAData(t, ed, time.Now().Add(time.Hour)),
 	})
 	winner, err := newTLSCAData()
 	require.NoError(t, err)

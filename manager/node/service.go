@@ -302,10 +302,8 @@ func (ns *nodeService) RestoreCapacity(ctx context.Context, req *nodev1.RestoreC
 		"namespace", req.PodInfo.Namespace,
 		"container_name", req.PodInfo.ContainerName)
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      req.PodInfo.Name,
-			Namespace: req.PodInfo.Namespace,
-		},
+		Name:      req.PodInfo.Name,
+		Namespace: req.PodInfo.Namespace,
 	}
 	if err := ns.kube.Get(ctx, client.ObjectKeyFromObject(pod), pod); err != nil {
 		return nil, err
@@ -377,10 +375,8 @@ func (ns *nodeService) evictPod(ctx context.Context, req *nodev1.RestoreCapacity
 		}, nil
 	}
 	migration := &v1.Migration{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      req.PodInfo.Name,
-			Namespace: req.PodInfo.Namespace,
-		},
+		Name:      req.PodInfo.Name,
+		Namespace: req.PodInfo.Namespace,
 	}
 	// wait for the migration to have target pod IP
 	pCtx, cancel := context.WithTimeout(ctx, ns.timeouts.EvictionTimeout)
@@ -742,10 +738,8 @@ func (ns *nodeService) PrepareEvac(ctx context.Context, req *nodev1.EvacRequest)
 	log.Info("got evac preparation request")
 
 	migration := &v1.Migration{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      req.PodInfo.Name,
-			Namespace: req.PodInfo.Namespace,
-		},
+		Name:      req.PodInfo.Name,
+		Namespace: req.PodInfo.Namespace,
 	}
 	// wait for the migration to be claimed
 	pCtx, cancel := context.WithTimeout(ctx, ns.timeouts.MigrationClaim)
@@ -886,10 +880,8 @@ func (ns *nodeService) Evac(ctx context.Context, req *nodev1.EvacRequest) (*node
 // AbortEvac aborts a migration of a specific container by setting it as failed.
 func (ns *nodeService) AbortEvac(ctx context.Context, req *nodev1.EvacRequest) (*nodev1.EvacResponse, error) {
 	migration := &v1.Migration{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      req.PodInfo.Name,
-			Namespace: req.PodInfo.Namespace,
-		},
+		Name:      req.PodInfo.Name,
+		Namespace: req.PodInfo.Namespace,
 	}
 	log := ns.log.With("pod_name", req.PodInfo.Name,
 		"namespace", req.PodInfo.Namespace,

@@ -482,11 +482,9 @@ func addContainer(name, image string, command []string, args []string, ports ...
 
 func testPod(opts ...podOption) *corev1.Pod {
 	p := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: "zeropod-e2e-",
-			Namespace:    "default",
-			Labels:       map[string]string{"app": "zeropod-e2e"},
-		},
+		GenerateName: "zeropod-e2e-",
+		Namespace:    "default",
+		Labels:       map[string]string{"app": "zeropod-e2e"},
 		Spec: corev1.PodSpec{
 			RuntimeClassName: new(v1.RuntimeClassName),
 		},
@@ -505,10 +503,8 @@ func testPod(opts ...podOption) *corev1.Pod {
 
 func testService(port int) *corev1.Service {
 	return &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: "zeropod-e2e-",
-			Namespace:    "default",
-		},
+		GenerateName: "zeropod-e2e-",
+		Namespace:    "default",
 		Spec: corev1.ServiceSpec{
 			Selector: map[string]string{"app": "zeropod-e2e"},
 			Type:     corev1.ServiceTypeNodePort,
@@ -553,10 +549,8 @@ func createPodAndWait(t testing.TB, ctx context.Context, client client.Client, p
 
 func freezerDeployment(name, namespace string, memoryMiB int, opts ...podOption) *appsv1.Deployment {
 	deploy := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
+		Name:      name,
+		Namespace: namespace,
 		Spec: appsv1.DeploymentSpec{
 			Selector: &metav1.LabelSelector{
 				MatchLabels: map[string]string{
@@ -713,7 +707,7 @@ func probeHTTP(t testing.TB, addr string) {
 }
 
 func cordonNode(t testing.TB, ctx context.Context, client client.Client, name string) (uncordon func()) {
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	node := &corev1.Node{Name: name}
 	assert.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := client.Get(ctx, objectName(node), node); err != nil {
 			return err
@@ -727,7 +721,7 @@ func cordonNode(t testing.TB, ctx context.Context, client client.Client, name st
 }
 
 func uncordonNode(t testing.TB, ctx context.Context, client client.Client, name string) {
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	node := &corev1.Node{Name: name}
 	assert.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := client.Get(ctx, objectName(node), node); err != nil {
 			return err

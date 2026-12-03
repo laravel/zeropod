@@ -836,12 +836,10 @@ func generateTLSCA(ctx context.Context, client kubernetes.Interface, namespace s
 		return nil, err
 	}
 	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      caSecretName,
-			Namespace: namespace,
-		},
-		Data: data,
-		Type: corev1.SecretTypeTLS,
+		Name:      caSecretName,
+		Namespace: namespace,
+		Data:      data,
+		Type:      corev1.SecretTypeTLS,
 	}
 	secret, err = client.CoreV1().Secrets(namespace).Create(ctx, secret, metav1.CreateOptions{})
 	if kerrors.IsAlreadyExists(err) {

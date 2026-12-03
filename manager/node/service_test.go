@@ -25,9 +25,7 @@ import (
 
 func TestSetContainerStatus(t *testing.T) {
 	migration := &v1.Migration{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "foo",
-		},
+		Name: "foo",
 		Status: v1.MigrationStatus{
 			Containers: []v1.MigrationContainerStatus{
 				{
@@ -667,7 +665,7 @@ func TestAbortEvac(t *testing.T) {
 
 func newPod(containerName string, requests corev1.ResourceList) *corev1.Pod {
 	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "default"},
+		Name: "foo", Namespace: "default",
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{{
 				Name: containerName,
@@ -692,7 +690,7 @@ func setScaledDown(pod *corev1.Pod) error {
 
 func newNode(name string, cap corev1.ResourceList) *corev1.Node {
 	return &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Name: name,
 		Status: corev1.NodeStatus{
 			Capacity: cap,
 		},
@@ -701,7 +699,7 @@ func newNode(name string, cap corev1.ResourceList) *corev1.Node {
 
 func newMigration(targetPodIP string) *v1.Migration {
 	return &v1.Migration{
-		ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "default"},
+		Name: "foo", Namespace: "default",
 		Spec: v1.MigrationSpec{
 			TargetPodIP: targetPodIP,
 		},
@@ -710,7 +708,7 @@ func newMigration(targetPodIP string) *v1.Migration {
 
 func newRestoreMigration(name, podTemplateHash, containerName, containerID string, imageServer *v1.MigrationServer) *v1.Migration {
 	return &v1.Migration{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Name: name, Namespace: "default",
 		Spec: v1.MigrationSpec{
 			SourceNode:      "node2",
 			SourcePod:       name,
