@@ -44,6 +44,7 @@ const (
 	CriuBin            = "/bin/criu"
 	caCertFile         = "/tls/ca.crt"
 	caKeyFile          = "/tls/ca.key"
+	caBundleFile       = "/tls/ca-bundle.crt"
 )
 
 var (

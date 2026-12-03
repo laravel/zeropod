@@ -3,7 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -99,12 +99,12 @@ func prepareTLS(t *testing.T) (*x509.Certificate, tls.Certificate, tls.Certifica
 		t.Fatal(err)
 	}
 
-	serverCert, err := GenCert(ca, caCert.PrivateKey.(ed25519.PrivateKey), net.ParseIP("127.0.0.1"))
+	serverCert, err := GenCert(ca, caCert.PrivateKey.(crypto.Signer), net.ParseIP("127.0.0.1"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	clientCert, err := GenCert(ca, caCert.PrivateKey.(ed25519.PrivateKey), net.ParseIP("127.0.0.2"))
+	clientCert, err := GenCert(ca, caCert.PrivateKey.(crypto.Signer), net.ParseIP("127.0.0.2"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,13 +2,30 @@ package main
 
 import (
 	"context"
+	"crypto"
+	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/containerd/containerd/v2/cmd/containerd/server/config"
+	"github.com/laravel/zeropod/manager/node"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 const (
@@ -233,4 +250,144 @@ func setupTestConfig(t *testing.T, tc testConfig) string {
 		require.NoError(t, backupContainerdConfig(configFile.Name()))
 	}
 	return configFile.Name()
+}
+
+func testCAData(t *testing.T, priv crypto.Signer, notAfter time.Time) map[string][]byte {
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             time.Now(),
+		NotAfter:              notAfter,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, priv.Public(), priv)
+	require.NoError(t, err)
+	key, err := x509.MarshalPKCS8PrivateKey(priv)
+	require.NoError(t, err)
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	return map[string][]byte{
+		corev1.TLSCertKey:       cert,
+		corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}),
+		caBundleKey:             cert,
+	}
+}
+
+func bundleCerts(bundle []byte) [][]byte {
+	var certs [][]byte
+	for {
+		var block *pem.Block
+		block, bundle = pem.Decode(bundle)
+		if block == nil {
+			return certs
+		}
+		certs = append(certs, pem.EncodeToMemory(block))
+	}
+}
+
+func TestRotateTLSCAReplace(t *testing.T) {
+	_, ed, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	mldsa65, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	current, err := mldsa.GenerateKey(node.KeyParameters())
+	require.NoError(t, err)
+
+	for name, tc := range map[string]struct {
+		key      crypto.Signer
+		notAfter time.Time
+	}{
+		"ed25519":     {key: ed, notAfter: time.Now().Add(time.Hour)},
+		"other mldsa": {key: mldsa65, notAfter: time.Now().Add(time.Hour)},
+		"expired":     {key: current, notAfter: time.Now().Add(-time.Hour)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data, _, err := rotateTLSCA(testCAData(t, tc.key, tc.notAfter), time.Now())
+			require.NoError(t, err)
+			ca, err := tls.X509KeyPair(data[corev1.TLSCertKey], data[corev1.TLSPrivateKeyKey])
+			require.NoError(t, err)
+			assert.Equal(t, node.KeyParameters(), ca.PrivateKey.(*mldsa.PrivateKey).PublicKey().Parameters())
+			assert.Equal(t, data[corev1.TLSCertKey], data[caBundleKey])
+		})
+	}
+}
+
+func TestRotateTLSCA(t *testing.T) {
+	priv, err := mldsa.GenerateKey(node.KeyParameters())
+	require.NoError(t, err)
+	expiry := time.Now().Add(2 * caNextBefore).Truncate(time.Second)
+	initial := testCAData(t, priv, expiry)
+
+	data, _, err := rotateTLSCA(initial, expiry.Add(-caNextBefore-24*time.Hour))
+	require.NoError(t, err)
+	assert.Nil(t, data)
+
+	now := expiry.Add(-caNextBefore + 24*time.Hour)
+	withNext, _, err := rotateTLSCA(initial, now)
+	require.NoError(t, err)
+	assert.Equal(t, initial[corev1.TLSCertKey], withNext[corev1.TLSCertKey])
+	assert.ElementsMatch(t, [][]byte{initial[corev1.TLSCertKey], withNext[caNextCertKey]}, bundleCerts(withNext[caBundleKey]))
+
+	data, _, err = rotateTLSCA(withNext, now)
+	require.NoError(t, err)
+	assert.Nil(t, data, "next CA should only be added once")
+
+	promoted, _, err := rotateTLSCA(withNext, expiry.Add(-caPromoteBefore+24*time.Hour))
+	require.NoError(t, err)
+	assert.Equal(t, withNext[caNextCertKey], promoted[corev1.TLSCertKey])
+	assert.Equal(t, withNext[caNextKeyKey], promoted[corev1.TLSPrivateKeyKey])
+	assert.NotContains(t, promoted, caNextCertKey)
+	assert.ElementsMatch(t, [][]byte{initial[corev1.TLSCertKey], promoted[corev1.TLSCertKey]}, bundleCerts(promoted[caBundleKey]))
+
+	bundle, err := trustBundle(promoted, expiry.Add(time.Hour))
+	require.NoError(t, err)
+	assert.Equal(t, [][]byte{promoted[corev1.TLSCertKey]}, bundleCerts(bundle))
+}
+
+// TestEnsureTLSCAConcurrentUpdate simulates another node replacing the CA
+// right after we read the secret.
+func TestEnsureTLSCAConcurrentUpdate(t *testing.T) {
+	const namespace = "zeropod-system"
+	gvr := corev1.SchemeGroupVersion.WithResource("secrets")
+	_, ed, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	client := fake.NewClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: caSecretName, Namespace: namespace, ResourceVersion: "1"},
+		Data:       testCAData(t, ed, time.Now().Add(time.Hour)),
+	})
+	winner, err := newTLSCAData()
+	require.NoError(t, err)
+
+	client.PrependReactor("update", "secrets", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+		secret := action.(k8stesting.UpdateAction).GetObject().(*corev1.Secret)
+		current, err := client.Tracker().Get(gvr, namespace, caSecretName)
+		if err != nil {
+			return true, nil, err
+		}
+		if current.(*corev1.Secret).ResourceVersion != secret.ResourceVersion {
+			return true, nil, kerrors.NewConflict(gvr.GroupResource(), caSecretName, errors.New("stale resourceVersion"))
+		}
+		return false, nil, nil
+	})
+	raced := false
+	client.PrependReactor("get", "secrets", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+		if raced {
+			return false, nil, nil
+		}
+		raced = true
+		obj, err := client.Tracker().Get(gvr, namespace, caSecretName)
+		if err != nil {
+			return true, nil, err
+		}
+		stale := obj.(*corev1.Secret)
+		updated := stale.DeepCopy()
+		updated.Data = winner
+		updated.ResourceVersion = "2"
+		return true, stale, client.Tracker().Update(gvr, updated, namespace)
+	})
+
+	secret, err := ensureTLSCA(t.Context(), client, namespace, time.Now())
+	require.NoError(t, err)
+	assert.True(t, raced)
+	assert.Equal(t, winner, secret.Data)
 }

@@ -2,7 +2,7 @@ package image_test
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -37,7 +37,7 @@ const (
 // CA.
 type testCA struct {
 	ca   *x509.Certificate
-	key  ed25519.PrivateKey
+	key  crypto.Signer
 	pool *x509.CertPool
 }
 
@@ -48,7 +48,7 @@ func newTestCA(t *testing.T) *testCA {
 	require.NoError(t, err)
 	pool := x509.NewCertPool()
 	pool.AddCert(ca)
-	return &testCA{ca: ca, key: caCert.PrivateKey.(ed25519.PrivateKey), pool: pool}
+	return &testCA{ca: ca, key: caCert.PrivateKey.(crypto.Signer), pool: pool}
 }
 
 // nodeTLS returns the TLS config of a manager with ip and the pin of its key.
