@@ -433,6 +433,12 @@ func resources(res corev1.ResourceRequirements) podOption {
 	}
 }
 
+func terminationGracePeriod(dur time.Duration) podOption {
+	return func(p *pod) {
+		p.spec.TerminationGracePeriodSeconds = new(int64(dur.Seconds()))
+	}
+}
+
 func livenessProbe(probe *corev1.Probe) podOption {
 	return func(p *pod) {
 		for i := range p.spec.Containers {
@@ -875,6 +881,22 @@ func isRunning(ctx context.Context, c client.Client, pod *corev1.Pod, containerN
 	}
 	v, ok := pod.GetLabels()[path.Join(manager.StatusLabelKeyPrefix, containerName)]
 	return ok && v == shimv1.ContainerPhase_RUNNING.String(), nil
+}
+
+// waitForExitCode waits until the first container of pod has terminated with
+// exitCode, either in its current or its last state.
+func waitForExitCode(t testing.TB, ctx context.Context, c client.Client, pod *corev1.Pod, exitCode int32) {
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		require.NoError(collect, c.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+		require.NotEmpty(collect, pod.Status.ContainerStatuses)
+		status := pod.Status.ContainerStatuses[0]
+		terminated := status.LastTerminationState.Terminated
+		if status.State.Terminated != nil {
+			terminated = status.State.Terminated
+		}
+		require.NotNil(collect, terminated, "container has not terminated")
+		assert.Equal(collect, exitCode, terminated.ExitCode)
+	}, time.Minute, time.Second)
 }
 
 func findMetricByLabelMatch(metrics []*dto.Metric, labels map[string]string) (*dto.Metric, bool) {
