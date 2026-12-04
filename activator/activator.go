@@ -157,12 +157,9 @@ func (s *Server) GetListeners(ctx context.Context, pid int) []Listener {
 const AttachActivatorFlag = "-zeropod-attach-activator"
 
 // AttachExec attaches the activator using exec on itself.
-func (s *Server) AttachExec() error {
-	out, err := exec.Command(os.Args[0], AttachActivatorFlag, strconv.Itoa(s.sandboxPid)).CombinedOutput()
+func (s *Server) AttachExec(execFunc ExecFunc) error {
+	out, err := execFunc(exec.Command(os.Args[0], AttachActivatorFlag, strconv.Itoa(s.sandboxPid)))
 	if err != nil {
-		if strings.Contains(err.Error(), "no child processes") {
-			return nil
-		}
 		return fmt.Errorf("executing external attach: %s: %s", err, out)
 	}
 	return nil

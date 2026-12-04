@@ -1,8 +1,12 @@
 package reuse
 
-import "time"
+import (
+	"time"
 
-func (act *Activator) AttachExec() error {
+	"github.com/laravel/zeropod/activator"
+)
+
+func (act *Activator) AttachExec(activator.ExecFunc) error {
 	return nil
 }
 
