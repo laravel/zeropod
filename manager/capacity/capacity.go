@@ -26,14 +26,22 @@ const (
 	labelResource = "resource"
 )
 
+// RestoreKey identifies a container within a particular pod lifetime.
+type RestoreKey string
+
+func NewRestoreKey(pod *corev1.Pod, container string) RestoreKey {
+	return RestoreKey(string(pod.UID) + "/" + container)
+}
+
 type Tracker interface {
 	Capacity(name corev1.ResourceName) resource.Quantity
-	Requested(name corev1.ResourceName) resource.Quantity
+	// Requested includes active reservations except the one held by except. An empty key includes all.
+	Requested(name corev1.ResourceName, except RestoreKey) resource.Quantity
 	SetCapacity(name corev1.ResourceName, q resource.Quantity)
 	SetRequested(name corev1.ResourceName, q resource.Quantity)
 	// Reserve marks q as requested by a restore that has been admitted but
-	// might not be reflected in Requested yet.
-	Reserve(name corev1.ResourceName, q resource.Quantity)
+	// might not be reflected in Requested yet, replacing any prior reservation for key.
+	Reserve(key RestoreKey, name corev1.ResourceName, q resource.Quantity)
 	Threshold(name corev1.ResourceName) float64
 	IncEvicted()
 	UseCheckpointMemory() bool
@@ -63,7 +71,7 @@ func (c *NodeTracker) Capacity(name corev1.ResourceName) resource.Quantity {
 }
 
 // Requested returns the node requested resources for the [corev1.ResourceName].
-func (c *NodeTracker) Requested(name corev1.ResourceName) resource.Quantity {
+func (c *NodeTracker) Requested(name corev1.ResourceName, except RestoreKey) resource.Quantity {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.requested[name]
@@ -87,7 +95,7 @@ func (c *NodeTracker) SetRequested(name corev1.ResourceName, q resource.Quantity
 
 // Reserve is a no-op as the requested resources are based on pod requests,
 // which already include pods that are being restored.
-func (c *NodeTracker) Reserve(name corev1.ResourceName, q resource.Quantity) {}
+func (c *NodeTracker) Reserve(key RestoreKey, name corev1.ResourceName, q resource.Quantity) {}
 
 func (c *NodeTracker) IncEvicted() {
 	c.metrics.evicted.With(prometheus.Labels{labelNode: c.name}).Inc()

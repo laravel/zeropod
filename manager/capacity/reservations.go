@@ -15,7 +15,7 @@ type reservations struct {
 	mu      sync.Mutex
 	ttl     time.Duration
 	now     func() time.Time
-	entries []reservation
+	entries map[RestoreKey]reservation
 }
 
 type reservation struct {
@@ -24,35 +24,34 @@ type reservation struct {
 }
 
 func newReservations(ttl time.Duration) *reservations {
-	return &reservations{ttl: ttl, now: time.Now}
+	return &reservations{ttl: ttl, now: time.Now, entries: make(map[RestoreKey]reservation)}
 }
 
 // add reserves bytes until the TTL expires. A TTL of zero disables
 // reservations.
-func (r *reservations) add(bytes int64) {
+func (r *reservations) add(key RestoreKey, bytes int64) {
 	if r.ttl <= 0 || bytes <= 0 {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.entries = append(r.entries, reservation{bytes: bytes, expires: r.now().Add(r.ttl)})
+	r.entries[key] = reservation{bytes: bytes, expires: r.now().Add(r.ttl)}
 }
 
-// total prunes expired reservations and returns the sum of the rest in bytes.
-func (r *reservations) total() int64 {
+// totalExcept prunes expired reservations and counts the other restores.
+func (r *reservations) totalExcept(except RestoreKey) int64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.now()
 	var total int64
-	live := r.entries[:0]
-	for _, res := range r.entries {
+	for key, res := range r.entries {
 		if !now.Before(res.expires) {
+			delete(r.entries, key)
 			continue
 		}
-		live = append(live, res)
-		total += res.bytes
+		if key != except {
+			total += res.bytes
+		}
 	}
-	clear(r.entries[len(live):])
-	r.entries = live
 	return total
 }

@@ -40,11 +40,11 @@ func (m *SystemMemoryTracker) Capacity(name corev1.ResourceName) resource.Quanti
 
 // Requested gets memory requests from the current system memory usage plus
 // the memory reserved for admitted restores.
-func (m *SystemMemoryTracker) Requested(name corev1.ResourceName) resource.Quantity {
+func (m *SystemMemoryTracker) Requested(name corev1.ResourceName, except RestoreKey) resource.Quantity {
 	if name == corev1.ResourceMemory {
-		return m.requestedNodeMemory()
+		return m.requestedNodeMemory(except)
 	}
-	return m.Tracker.Requested(name)
+	return m.Tracker.Requested(name, except)
 }
 
 // SetCapacity sets the memory capacity to the total node memory.
@@ -59,7 +59,7 @@ func (m *SystemMemoryTracker) SetCapacity(name corev1.ResourceName, q resource.Q
 // the memory reserved for admitted restores.
 func (m *SystemMemoryTracker) SetRequested(name corev1.ResourceName, q resource.Quantity) {
 	if name == corev1.ResourceMemory {
-		q = m.requestedNodeMemory()
+		q = m.requestedNodeMemory("")
 	}
 	m.Tracker.SetRequested(name, q)
 }
@@ -68,12 +68,12 @@ func (m *SystemMemoryTracker) SetRequested(name corev1.ResourceName, q resource.
 // reservation TTL expires. The restore only allocates its memory after being
 // admitted, so without this every restore of a burst would be checked against
 // the same system memory usage.
-func (m *SystemMemoryTracker) Reserve(name corev1.ResourceName, q resource.Quantity) {
+func (m *SystemMemoryTracker) Reserve(key RestoreKey, name corev1.ResourceName, q resource.Quantity) {
 	if name == corev1.ResourceMemory {
-		m.reservations.add(q.Value())
+		m.reservations.add(key, q.Value())
 		return
 	}
-	m.Tracker.Reserve(name, q)
+	m.Tracker.Reserve(key, name, q)
 }
 
 func (m *SystemMemoryTracker) UseCheckpointMemory() bool {
@@ -88,12 +88,12 @@ func (m *SystemMemoryTracker) totalNodeMemory() resource.Quantity {
 	return *resource.NewQuantity(int64(memStats.totalBytes), resource.BinarySI)
 }
 
-func (m *SystemMemoryTracker) requestedNodeMemory() resource.Quantity {
+func (m *SystemMemoryTracker) requestedNodeMemory(except RestoreKey) resource.Quantity {
 	memStats, err := sysMemoryStats(m.memInfoPath)
 	if err != nil {
 		return resource.Quantity{}
 	}
-	return *resource.NewQuantity(int64(memStats.usedBytes)+m.reservations.total(), resource.BinarySI)
+	return *resource.NewQuantity(int64(memStats.usedBytes)+m.reservations.totalExcept(except), resource.BinarySI)
 }
 
 type sysMemory struct {
