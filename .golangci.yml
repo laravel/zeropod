@@ -1,0 +1,12 @@
+version: "2"
+linters:
+  exclusions:
+    paths:
+      # copies of upstream containerd, see shim/task/doc.go
+      - shim/task/oom/
+      - shim/task/service\.go$
+    rules:
+      # TODO: switch to netlink sock_diag, same as the //lint:ignore for
+      # staticcheck itself.
+      - linters: [staticcheck]
+        text: 'procfs\.FS\)\.NetTCP6? is deprecated'

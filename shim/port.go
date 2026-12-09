@@ -72,11 +72,13 @@ func listeningPorts(pid int) ([]uint16, error) {
 		return nil, err
 	}
 
+	//lint:ignore SA1019 TODO: switch to netlink sock_diag
 	tcp, err := fs.NetTCP()
 	if err != nil {
 		return nil, err
 	}
 
+	//lint:ignore SA1019 TODO: switch to netlink sock_diag
 	tcp6, err := fs.NetTCP6()
 	if err != nil {
 		return nil, err

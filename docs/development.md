@@ -33,3 +33,18 @@ tests can also be run but it's a bit more involved than just running `go test`
 since that requires `GOOS=linux`. You can use `make docker-test-e2e` to run
 the e2e tests within a docker container, so everything will be run on the
 linux podman VM.
+
+## Bumping containerd
+
+Some files in `shim/task` are copies of upstream containerd, see
+[shim/task/doc.go](../shim/task/doc.go). After bumping containerd in `go.mod`,
+compare them against the new version and carry over any upstream changes:
+
+```bash
+U=$(go list -m -f '{{.Dir}}' github.com/containerd/containerd/v2)
+diff $U/cmd/containerd-shim-runc-v2/task/service.go shim/task/service.go
+diff $U/cmd/containerd-shim-runc-v2/task/plugin/plugin_linux.go shim/task/plugin/plugin_linux.go
+diff -r $U/internal/oom shim/task/oom
+```
+
+Only the differences listed in `doc.go` should remain.
