@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -11,10 +12,13 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/containerd/cgroups/v3/cgroup2"
 	"github.com/containerd/log"
 	"github.com/prometheus/procfs"
 	"golang.org/x/sys/unix"
 )
+
+const cgroupRoot = "/sys/fs/cgroup"
 
 type Network string
 
@@ -195,51 +199,46 @@ func getListenersOfPID(ctx context.Context, pid int, closeFD bool, ignoredInodes
 	return listeners, nil
 }
 
-// ContainerPids returns a slice of all pids in the same pidns of pid (including
-// pid).
+// ContainerPids returns all pids in the cgroup of pid, including nested
+// cgroups, sorted ascending.
 func ContainerPids(pid int) ([]int, error) {
-	rootProc, err := procfs.NewProc(pid)
+	group, err := cgroup2.PidGroupPath(pid)
 	if err != nil {
 		return nil, err
 	}
-	rootNs, err := rootProc.Namespaces()
-	if err != nil {
-		return nil, err
-	}
-	pidNSInode := rootNs["pid"].Inode
-
-	pfs, err := procfs.NewDefaultFS()
-	if err != nil {
-		return nil, err
-	}
-	procs, err := pfs.AllProcs()
-	if err != nil {
-		return nil, err
-	}
-
-	containerProcs := []int{}
-	for _, proc := range procs {
-		target, err := os.Readlink(filepath.Join(procfs.DefaultMountPoint, strconv.Itoa(proc.PID), "ns", "pid"))
+	pids := []int{}
+	err = filepath.WalkDir(filepath.Join(cgroupRoot, group), func(path string, d fs.DirEntry, err error) error {
+		// nested cgroups can be removed while we walk
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
-			continue
+			return err
 		}
-
-		fields := strings.SplitN(target, ":", 2)
-		if len(fields) != 2 {
-			continue
+		if !d.IsDir() {
+			return nil
 		}
-
-		inode, err := strconv.ParseUint(strings.Trim(fields[1], "[]"), 10, 32)
+		procs, err := os.ReadFile(filepath.Join(path, "cgroup.procs"))
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
-			continue
+			return err
 		}
-
-		if uint32(inode) != pidNSInode {
-			continue
+		for _, f := range strings.Fields(string(procs)) {
+			p, err := strconv.Atoi(f)
+			if err != nil {
+				return fmt.Errorf("parsing %s/cgroup.procs: %w", path, err)
+			}
+			pids = append(pids, p)
 		}
-		containerProcs = append(containerProcs, proc.PID)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return containerProcs, nil
+	slices.Sort(pids)
+	return pids, nil
 }
 
 // NSPid returns the pid of the host pid as seen from its own (innermost) pid
