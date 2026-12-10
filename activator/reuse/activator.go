@@ -31,7 +31,7 @@ type Activator struct {
 	ports          []uint16
 	mu             sync.Mutex
 	listeners      map[listenerKey]*listenerGroup
-	wakeInodes     []uint64
+	ownInodes      []uint64
 	log            *log.Entry
 	ns             ns.NetNS
 	started        atomic.Bool
@@ -501,7 +501,7 @@ func (act *Activator) Reset() error {
 		ln.wake.closeListener()
 		ln.probe.closeListener()
 	}
-	act.wakeInodes = []uint64{}
+	act.ownInodes = []uint64{}
 	for k := range act.listeners {
 		if err := act.ns.Do(func(nn ns.NetNS) error {
 			if err := act.listenWake(k.port, k.network, act.listeners[k]); err != nil {

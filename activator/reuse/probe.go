@@ -19,7 +19,11 @@ type probeListener struct {
 func (act *Activator) listenProbe(port uint16, network activator.Network, lg *listenerGroup) error {
 	ln, err := listenReuseport(port, network, int(lg.app.uid))
 	if err != nil {
-		return fmt.Errorf("wake listener: %w", err)
+		return fmt.Errorf("probe listener: %w", err)
+	}
+	if err := act.addOwnInode(ln); err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("probe listener: %w", err)
 	}
 	lg.probe.ln = ln
 	return nil
