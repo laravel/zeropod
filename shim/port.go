@@ -2,6 +2,7 @@ package shim
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -9,17 +10,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/laravel/zeropod/activator"
 	"github.com/prometheus/procfs"
 )
 
 const (
-	stateListen  = 10
 	procPath     = "/proc"
 	childrenFile = "children"
 	taskDir      = "task"
 )
 
-// listeningPorts finds all ports of the pid that are in listen state of the
+// listeningPortsDeep finds all ports of the pid that are in listen state of the
 // supplied process and all child processes. It finds both, ipv4 and ipv6
 // sockets.
 func listeningPortsDeep(pid int) ([]uint16, error) {
@@ -27,24 +28,25 @@ func listeningPortsDeep(pid int) ([]uint16, error) {
 	if err != nil {
 		return nil, fmt.Errorf("finding child pids: %w", err)
 	}
+	socks, err := activator.ListeningSockets(pid)
+	if err != nil {
+		return nil, err
+	}
 
 	// use a map to eliminate duplicates
 	portMap := map[uint16]struct{}{}
 	for _, pid := range append([]int{pid}, children...) {
-		p, err := listeningPorts(pid)
+		inos, err := inodes(pid)
 		if err != nil {
 			return nil, err
 		}
-		for _, port := range p {
-			portMap[port] = struct{}{}
+		for _, sock := range socks {
+			if _, ok := inos[uint64(sock.INode)]; ok {
+				portMap[sock.ID.SourcePort] = struct{}{}
+			}
 		}
 	}
-	ports := []uint16{}
-	for k := range portMap {
-		ports = append(ports, k)
-	}
-
-	return ports, nil
+	return slices.Collect(maps.Keys(portMap)), nil
 }
 
 // listeningPortReady looks for listening ports of the pid process tree matching
@@ -53,56 +55,12 @@ func listeningPortReady(pid int, port uint16) {
 	exp := 1.0
 	for range 8 {
 		ports, err := listeningPortsDeep(pid)
-		if err != nil {
-			continue
-		}
-		if slices.Contains(ports, port) {
+		if err == nil && slices.Contains(ports, port) {
 			return
 		}
 		time.Sleep(time.Duration(20*exp) * time.Millisecond)
 		exp *= 2.0
 	}
-}
-
-// listeningPorts finds all ports of the pid that are in listen state of the
-// supplied process. It finds both, ipv4 and ipv6 sockets.
-func listeningPorts(pid int) ([]uint16, error) {
-	fs, err := procfs.NewFS(filepath.Join(procPath, strconv.Itoa(pid)))
-	if err != nil {
-		return nil, err
-	}
-
-	//lint:ignore SA1019 TODO: switch to netlink sock_diag
-	tcp, err := fs.NetTCP()
-	if err != nil {
-		return nil, err
-	}
-
-	//lint:ignore SA1019 TODO: switch to netlink sock_diag
-	tcp6, err := fs.NetTCP6()
-	if err != nil {
-		return nil, err
-	}
-
-	inos, err := inodes(pid)
-	if err != nil {
-		return nil, err
-	}
-
-	// use a map to eliminate duplicates
-	portMap := map[uint16]struct{}{}
-	for _, line := range append(tcp, tcp6...) {
-		if _, ok := inos[line.Inode]; ok && line.St == stateListen {
-			portMap[uint16(line.LocalPort)] = struct{}{}
-		}
-	}
-
-	ports := []uint16{}
-	for k := range portMap {
-		ports = append(ports, k)
-	}
-
-	return ports, err
 }
 
 func inodes(pid int) (map[uint64]struct{}, error) {

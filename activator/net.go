@@ -14,7 +14,9 @@ import (
 
 	"github.com/containerd/cgroups/v3/cgroup2"
 	"github.com/containerd/log"
+	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/prometheus/procfs"
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
@@ -63,10 +65,43 @@ func (ln Listener) OwnsFD() bool {
 
 var ErrExpectedListeningSockets = errors.New("expected listening sockets not found")
 
+// ListeningSockets returns the listening TCP sockets in the netns of pid.
+func ListeningSockets(pid int) ([]*netlink.Socket, error) {
+	nn, err := ns.GetNS(fmt.Sprintf("/proc/%d/ns/net", pid))
+	if err != nil {
+		return nil, err
+	}
+	//nolint:errcheck
+	defer nn.Close()
+	// the netlink socket stays in the netns it was created in
+	var h *netlink.Handle
+	if err := nn.Do(func(ns.NetNS) error {
+		h, err = netlink.NewHandle(unix.NETLINK_INET_DIAG)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	defer h.Close()
+
+	listening := []*netlink.Socket{}
+	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
+		socks, err := h.SocketDiagTCP(family)
+		if err != nil {
+			return nil, fmt.Errorf("sock_diag: %w", err)
+		}
+		for _, sock := range socks {
+			if sock.State == netlink.TCP_LISTEN {
+				listening = append(listening, sock)
+			}
+		}
+	}
+	return listening, nil
+}
+
 // GetListenersOfPID gets all [Listeners] in the network namespace of pid and
 // resolves their fds in the container of pid.
-func GetListenersOfPID(ctx context.Context, pid int, ignoredInodes ...uint64) (Listeners, error) {
-	return getListenersOfPID(ctx, pid, true, nil, ignoredInodes...)
+func GetListenersOfPID(ctx context.Context, pid int) (Listeners, error) {
+	return getListenersOfPID(ctx, pid, true, nil)
 }
 
 // GetListenersOfPIDWithFD gets the [Listeners] on ports in the network
@@ -78,42 +113,29 @@ func GetListenersOfPIDWithFD(ctx context.Context, pid int, ports []uint16, ignor
 }
 
 func getListenersOfPID(ctx context.Context, pid int, closeFD bool, ports []uint16, ignoredInodes ...uint64) (Listeners, error) {
-	fs, err := procfs.NewFS("/proc/" + strconv.Itoa(pid))
+	socks, err := ListeningSockets(pid)
 	if err != nil {
 		return nil, err
 	}
-
-	//lint:ignore SA1019 TODO: switch to netlink sock_diag
-	netTCP4, err := fs.NetTCP()
-	if err != nil {
-		return nil, err
-	}
-	//lint:ignore SA1019 TODO: switch to netlink sock_diag
-	netTCP6, err := fs.NetTCP6()
-	if err != nil {
-		return nil, err
-	}
-
 	listeners := Listeners{}
-	addListening := func(socks procfs.NetTCP, network Network) {
-		const tcpListen = 10
-		for _, sock := range socks {
-			if sock.St != tcpListen || slices.Contains(ignoredInodes, sock.Inode) {
-				continue
-			}
-			if len(ports) > 0 && !slices.Contains(ports, uint16(sock.LocalPort)) {
-				continue
-			}
-			listeners = append(listeners, Listener{
-				Port:    uint16(sock.LocalPort),
-				Network: network,
-				Inode:   uint32(sock.Inode),
-				UID:     sock.UID,
-			})
+	for _, sock := range socks {
+		if slices.Contains(ignoredInodes, uint64(sock.INode)) {
+			continue
 		}
+		if len(ports) > 0 && !slices.Contains(ports, sock.ID.SourcePort) {
+			continue
+		}
+		network := NetworkTCPAny
+		if sock.Family == unix.AF_INET {
+			network = NetworkTCP4
+		}
+		listeners = append(listeners, Listener{
+			Port:    sock.ID.SourcePort,
+			Network: network,
+			Inode:   sock.INode,
+			UID:     uint64(sock.UID),
+		})
 	}
-	addListening(netTCP4, NetworkTCP4)
-	addListening(netTCP6, NetworkTCPAny)
 	if len(listeners) == 0 {
 		return nil, fmt.Errorf("%w: no sockets found", ErrExpectedListeningSockets)
 	}
@@ -191,9 +213,8 @@ func takeListenerFd(pidfd, target int, port uint16) (int, Network, error) {
 		_ = unix.Close(fd)
 		return 0, "", fmt.Errorf("port mismatch: got %d, want %d", sockPort, port)
 	}
-	// the network we get from fs.NetTCP is inaccurate and does not
-	// distinguish between dual-stack and tcp6-only so we get it from the
-	// socket directly.
+	// the socket listing does not distinguish between dual-stack and
+	// tcp6-only so we get the network from the socket directly.
 	network, err := GetNetworkFromSock(fd)
 	if err != nil {
 		_ = unix.Close(fd)
@@ -228,7 +249,7 @@ func ContainerPids(pid int) ([]int, error) {
 		if err != nil {
 			return err
 		}
-		for _, f := range strings.Fields(string(procs)) {
+		for f := range strings.FieldsSeq(string(procs)) {
 			p, err := strconv.Atoi(f)
 			if err != nil {
 				return fmt.Errorf("parsing %s/cgroup.procs: %w", path, err)
