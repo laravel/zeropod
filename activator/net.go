@@ -30,6 +30,7 @@ type Listener struct {
 	UID     uint64   `json:"uid"`
 	Inode   uint32   `json:"-"`
 	OrigFd  int      `json:"-"`
+	HostPID int      `json:"-"`
 	FD      *os.File `json:"-"`
 	ownsFD  bool
 }
@@ -183,6 +184,7 @@ func getListenersOfPID(ctx context.Context, pid int, closeFD bool, ignoredInodes
 			}
 			listeners[i].Network = network
 			listeners[i].OrigFd = target
+			listeners[i].HostPID = cpid
 			inos[listener.Inode] = struct{}{}
 		}
 	}
@@ -238,6 +240,23 @@ func ContainerPids(pid int) ([]int, error) {
 		containerProcs = append(containerProcs, proc.PID)
 	}
 	return containerProcs, nil
+}
+
+// NSPid returns the pid of the host pid as seen from its own (innermost) pid
+// namespace.
+func NSPid(pid int) (int, error) {
+	proc, err := procfs.NewProc(pid)
+	if err != nil {
+		return 0, err
+	}
+	status, err := proc.NewStatus()
+	if err != nil {
+		return 0, err
+	}
+	if len(status.NSpids) == 0 {
+		return 0, fmt.Errorf("no NSpid for pid %d", pid)
+	}
+	return int(status.NSpids[len(status.NSpids)-1]), nil
 }
 
 // GetNetworkFromSock queries the socket fd to get the [Network] of the

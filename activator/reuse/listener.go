@@ -28,7 +28,11 @@ type wakeListener struct {
 	file *os.File
 }
 
+// appListener caches where the app's listening socket lives. pid is the pid
+// inside the container's pid namespace, which (unlike the host pid) survives a
+// restore along with the fd number. pid 0 means nothing is cached.
 type appListener struct {
+	pid int
 	fd  int
 	uid uint64
 }
@@ -131,7 +135,7 @@ func (act *Activator) registerListeners(pid int) error {
 	defer act.mu.Unlock()
 
 	before := time.Now()
-	listeners, err := act.listenerFds(pid)
+	listeners, fromCache, err := act.listenerFds(pid)
 	if err != nil {
 		return err
 	}
@@ -175,8 +179,15 @@ func (act *Activator) registerListeners(pid int) error {
 		if err := act.attachListener(appKey, l.FD.Fd(), ln.reuse.Listeners, ln.reuse.SelectOrMigrate); err != nil {
 			return fmt.Errorf("registering listener: %w", err)
 		}
-		act.log.Debugf("caching port %d fd %d uid %d", l.Port, l.OrigFd, l.UID)
-		act.listeners[key].app = appListener{fd: l.OrigFd, uid: l.UID}
+		if fromCache {
+			continue
+		}
+		nsPid, err := activator.NSPid(l.HostPID)
+		if err != nil {
+			act.log.WithError(err).Debugf("getting ns pid of %d, not caching port %d", l.HostPID, l.Port)
+		}
+		act.log.Debugf("caching port %d pid %d fd %d uid %d", l.Port, nsPid, l.OrigFd, l.UID)
+		act.listeners[key].app = appListener{pid: nsPid, fd: l.OrigFd, uid: l.UID}
 	}
 	if len(listeners) == 0 {
 		return fmt.Errorf("%w: no sockets found", activator.ErrExpectedListeningSockets)
@@ -210,10 +221,12 @@ func (act *Activator) probeAddrValue() [16]byte {
 	return ebpfProbeAddr
 }
 
-func (act *Activator) listenerFds(pid int) (activator.Listeners, error) {
+// listenerFds returns the listeners of pid's container and whether they were
+// all resolved from the cache.
+func (act *Activator) listenerFds(pid int) (activator.Listeners, bool, error) {
 	l, err := act.listenerFdsFromCache(pid)
 	if err == nil && len(l) > 0 && len(l) == len(act.listeners) {
-		return l, nil
+		return l, true, nil
 	}
 	// close fds in case the cache returned partial listeners
 	for _, ln := range l {
@@ -223,10 +236,10 @@ func (act *Activator) listenerFds(pid int) (activator.Listeners, error) {
 	}
 	listeners, err := activator.GetListenersOfPIDWithFD(act.log.Context, pid, act.wakeInodes...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	return listeners, nil
+	return listeners, false, nil
 }
 
 // attachListener attaches select_or_migrate to the listeners reuseport group
@@ -302,75 +315,107 @@ func (act *Activator) listenerFdsFromCache(pid int) (activator.Listeners, error)
 		return nil, nil
 	}
 
-	listeners := activator.Listeners{}
+	want := map[int]struct{}{}
+	for _, v := range cache {
+		if v.app.pid != 0 {
+			want[v.app.pid] = struct{}{}
+		}
+	}
+	if len(want) == 0 {
+		return nil, nil
+	}
+
 	pids, err := activator.ContainerPids(pid)
 	if err != nil {
 		return nil, err
 	}
-	resolved := map[listenerKey]struct{}{}
+	type proc struct{ hostPid, pidfd int }
+	procs := map[int]proc{}
+	defer func() {
+		for _, p := range procs {
+			_ = unix.Close(p.pidfd)
+		}
+	}()
 	for _, cpid := range pids {
-		// bail out early as we found all listeners
-		if len(resolved) == len(cache) {
+		if len(procs) == len(want) {
 			break
 		}
-
+		nsPid, err := activator.NSPid(cpid)
+		if err != nil {
+			continue
+		}
+		if _, ok := want[nsPid]; !ok {
+			continue
+		}
 		pidfd, err := unix.PidfdOpen(cpid, 0)
 		if err != nil {
 			continue
 		}
-		//nolint:errcheck
-		defer unix.Close(pidfd)
+		procs[nsPid] = proc{hostPid: cpid, pidfd: pidfd}
+	}
 
-		for k, v := range cache {
-			if _, ok := resolved[k]; ok {
-				continue
-			}
-			fd, err := unix.PidfdGetfd(pidfd, v.app.fd, 0)
-			if err != nil {
-				continue
-			}
-			var stat unix.Stat_t
-			if err := unix.Fstat(int(fd), &stat); err != nil {
-				_ = unix.Close(fd)
-				continue
-			}
-
-			sockaddr, err := unix.Getsockname(fd)
-			if err != nil {
-				_ = unix.Close(fd)
-				continue
-			}
-
-			var port int
-			switch sa := sockaddr.(type) {
-			case *unix.SockaddrInet4:
-				port = sa.Port
-			case *unix.SockaddrInet6:
-				port = sa.Port
-			}
-			if k.port != uint16(port) {
-				_ = unix.Close(fd)
-				continue
-			}
-			network, err := activator.GetNetworkFromSock(fd)
-			if err != nil {
-				_ = unix.Close(fd)
-				continue
-			}
-			if network != k.network {
-				_ = unix.Close(fd)
-				continue
-			}
-			resolved[k] = struct{}{}
-			listeners = append(listeners, activator.Listener{
-				Port:    k.port,
-				Network: network,
-				FD:      os.NewFile(uintptr(fd), ""),
-				OrigFd:  v.app.fd,
-				UID:     v.app.uid,
-				Inode:   uint32(stat.Ino),
-			})
+	listeners := activator.Listeners{}
+	for k, v := range cache {
+		p, ok := procs[v.app.pid]
+		if !ok {
+			continue
 		}
+		ln, err := cachedListener(p.pidfd, k, v.app)
+		if err != nil {
+			act.log.WithError(err).Debugf("resolving cached listener port %d", k.port)
+			continue
+		}
+		ln.HostPID = p.hostPid
+		listeners = append(listeners, ln)
 	}
 	return listeners, nil
+}
+
+func cachedListener(pidfd int, k listenerKey, app appListener) (activator.Listener, error) {
+	fd, err := unix.PidfdGetfd(pidfd, app.fd, 0)
+	if err != nil {
+		return activator.Listener{}, fmt.Errorf("pidfd_getfd: %w", err)
+	}
+	ln, err := checkCachedListener(fd, k)
+	if err != nil {
+		_ = unix.Close(fd)
+		return activator.Listener{}, err
+	}
+	ln.OrigFd = app.fd
+	ln.UID = app.uid
+	return ln, nil
+}
+
+func checkCachedListener(fd int, k listenerKey) (activator.Listener, error) {
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return activator.Listener{}, fmt.Errorf("fstat: %w", err)
+	}
+	sockaddr, err := unix.Getsockname(fd)
+	if err != nil {
+		return activator.Listener{}, fmt.Errorf("getsockname: %w", err)
+	}
+	var port int
+	switch sa := sockaddr.(type) {
+	case *unix.SockaddrInet4:
+		port = sa.Port
+	case *unix.SockaddrInet6:
+		port = sa.Port
+	}
+	if k.port != uint16(port) {
+		return activator.Listener{}, fmt.Errorf("port mismatch: got %d", port)
+	}
+	network, err := activator.GetNetworkFromSock(fd)
+	if err != nil {
+		return activator.Listener{}, err
+	}
+	if network != k.network {
+		return activator.Listener{}, fmt.Errorf("network mismatch: got %s", network)
+	}
+	return activator.Listener{
+		Port:    k.port,
+		Network: network,
+		FD:      os.NewFile(uintptr(fd), ""),
+		Inode:   uint32(stat.Ino),
+	}, nil
 }
