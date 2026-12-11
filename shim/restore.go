@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/containerd/cgroups/v3/cgroup1"
+	cgroupsv2 "github.com/containerd/cgroups/v3/cgroup2"
 	"github.com/containerd/containerd/api/runtime/task/v3"
 	"github.com/containerd/containerd/api/types/runc/options"
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/process"
@@ -33,6 +36,7 @@ var (
 	ErrRestoreRequestFailed = errors.New("restore request failed")
 	ErrRestoreDial          = errors.New("failed to connect to node socket")
 	ErrInvalidCheckpoint    = errors.New("checkpoint data invalid")
+	ErrRecoveryFailed       = errors.New("restore recovery failed")
 )
 
 // Restore starts the container either from a checkpoint or from scratch
@@ -42,6 +46,10 @@ var (
 func (c *Container) Restore(ctx context.Context) (*runc.Container, process.Process, error) {
 	c.CheckpointRestore.Lock()
 	defer c.CheckpointRestore.Unlock()
+
+	if c.restoreFailed {
+		return nil, nil, ErrRecoveryFailed
+	}
 
 	if c.EvacDrainStarted() {
 		log.G(ctx).Info("evac drain started, not proceeding with restore")
@@ -69,6 +77,13 @@ func (c *Container) Restore(ctx context.Context) (*runc.Container, process.Proce
 		log.G(ctx).Errorf("restore failed, disabling checkpointing and retrying: %s", err)
 		c.cfg.DisableCheckpointing = true
 		cont, p, err = c.restore(ctx)
+		if err != nil {
+			c.restoreFailed = true
+			err = fmt.Errorf("%w: %w", ErrRecoveryFailed, err)
+			if killErr := killCgroupProcesses(c.cgroup); killErr != nil {
+				log.G(ctx).WithError(killErr).Warn("killing leftover processes after failed restore")
+			}
+		}
 	}
 	c.ReleaseLogFIFOs()
 	return cont, p, err
@@ -325,4 +340,33 @@ func getSandboxIP(cfg *v1.Config) (*netip.Addr, error) {
 		return nil, fmt.Errorf("sandbox IP not found")
 	}
 	return &sandboxIPs[0], nil
+}
+
+// killCgroupProcesses sends SIGKILL to all processes in the cgroup.
+func killCgroupProcesses(cg any) error {
+	switch cg := cg.(type) {
+	case nil:
+		return nil
+	case *cgroupsv2.Manager:
+		if err := cg.Kill(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	case cgroup1.Cgroup:
+		procs, err := cg.Processes(cgroup1.Freezer, true)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("listing cgroup processes: %w", err)
+		}
+		for _, p := range procs {
+			if err := unix.Kill(p.Pid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
+				return err
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported cgroup type %T", cg)
+	}
 }
