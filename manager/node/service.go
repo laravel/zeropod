@@ -48,6 +48,7 @@ const (
 var (
 	ErrLiveMigrationNotSupported = errors.New("live migration is not supported on this node")
 	errEmptyRequests             = errors.New("container has empty requests")
+	errMigrationFailed           = errors.New("migration is set to failed")
 )
 
 func nodeSocketAddress() string {
@@ -397,6 +398,20 @@ func (ns *nodeService) evictPod(ctx context.Context, req *nodev1.RestoreCapacity
 		// evicted we should still tell in the response that the restore was
 		// denied.
 		log.Error("waiting for target pod IP failed", "name", migration.Name, "error", err)
+		// The target pod might never get an IP. Failing the migration stops
+		// everything on this node from waiting on the target so the pod can
+		// terminate, and the target starts from scratch.
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			names := []string{}
+			for _, container := range migration.Spec.Containers {
+				names = append(names, container.Name)
+			}
+			if err := ns.setMigrationFailed(ctx, migration, names...); err != nil {
+				log.Error("setting migration to failed", "name", migration.Name, "error", err)
+			} else {
+				log.Info("set migration to failed as target pod IP is not set", "name", migration.Name)
+			}
+		}
 	}
 	return &nodev1.RestoreCapacityResponse{
 		Allowed:      false,
@@ -513,7 +528,7 @@ func (ns *nodeService) Restore(ctx context.Context, req *nodev1.RestoreRequest) 
 		}
 		return false, nil
 	}); err != nil {
-		_ = ns.setMigrationFailed(ctx, req.PodInfo.ContainerName, migration)
+		_ = ns.setMigrationFailed(ctx, migration, req.PodInfo.ContainerName)
 		log.Error("migration servers unset", "container_name", req.PodInfo.ContainerName)
 		return nil, fmt.Errorf("migration servers are not set on migration: %s", migration.Name)
 	}
@@ -546,7 +561,7 @@ func (ns *nodeService) Restore(ctx context.Context, req *nodev1.RestoreRequest) 
 	}
 	if migration.Spec.LiveMigration {
 		if !ns.liveMigrationSupported {
-			_ = ns.setMigrationFailed(ctx, req.PodInfo.ContainerName, migration)
+			_ = ns.setMigrationFailed(ctx, migration, req.PodInfo.ContainerName)
 			log.Error(ErrLiveMigrationNotSupported.Error())
 			return nil, ErrLiveMigrationNotSupported
 		}
@@ -571,14 +586,16 @@ func (ns *nodeService) Restore(ctx context.Context, req *nodev1.RestoreRequest) 
 	}, nil
 }
 
-func (ns *nodeService) setMigrationFailed(ctx context.Context, containerName string, migration *v1.Migration) error {
+func (ns *nodeService) setMigrationFailed(ctx context.Context, migration *v1.Migration, containerNames ...string) error {
 	if err := ns.updateMigrationStatus(ctx, client.ObjectKeyFromObject(migration), func(m *v1.Migration) (bool, error) {
-		setOrUpdateContainerStatus(m, containerName, func(status *v1.MigrationContainerStatus) {
-			status.Condition.Phase = v1.MigrationPhaseFailed
-		})
-		return true, nil
+		for _, name := range containerNames {
+			setOrUpdateContainerStatus(m, name, func(status *v1.MigrationContainerStatus) {
+				status.Condition.Phase = v1.MigrationPhaseFailed
+			})
+		}
+		return len(containerNames) > 0, nil
 	}); err != nil {
-		ns.log.Error("failed to update migration status", "container_name", containerName)
+		ns.log.Error("failed to update migration status", "container_names", containerNames)
 		return err
 	}
 	return nil
@@ -726,7 +743,7 @@ func (ns *nodeService) PrepareEvac(ctx context.Context, req *nodev1.EvacRequest)
 			log.Info("migration is claimed for evac")
 			return true, nil
 		}
-		return false, nil
+		return migrationFailed(migration, req.PodInfo.ContainerName), nil
 	}); err != nil {
 		log.Error("prepare evac request failed", "name", migration.Name, "error", err)
 		if err := ns.updateMigrationStatus(ctx, client.ObjectKeyFromObject(migration), func(m *v1.Migration) (bool, error) {
@@ -739,6 +756,10 @@ func (ns *nodeService) PrepareEvac(ctx context.Context, req *nodev1.EvacRequest)
 		}
 		return nil, err
 	}
+	if migrationFailed(migration, req.PodInfo.ContainerName) {
+		log.Info("migration is set to failed, aborting evac")
+		return nil, errMigrationFailed
+	}
 
 	log.Info("waiting for migration restore to be ready")
 	readyCtx, cancel := context.WithTimeout(ctx, ns.timeouts.MigrationReady)
@@ -747,9 +768,13 @@ func (ns *nodeService) PrepareEvac(ctx context.Context, req *nodev1.EvacRequest)
 		if err := ns.kube.Get(ctx, client.ObjectKeyFromObject(migration), migration); err != nil {
 			return false, err
 		}
-		return migration.Spec.RestoreReady, nil
+		return migration.Spec.RestoreReady || migrationFailed(migration, req.PodInfo.ContainerName), nil
 	}); err != nil {
 		return nil, err
+	}
+	if migrationFailed(migration, req.PodInfo.ContainerName) {
+		log.Info("migration is set to failed, aborting evac")
+		return nil, errMigrationFailed
 	}
 	log.Info("evac prepare done")
 
@@ -852,7 +877,7 @@ func (ns *nodeService) AbortEvac(ctx context.Context, req *nodev1.EvacRequest) (
 	if err := ns.kube.Get(ctx, client.ObjectKeyFromObject(migration), migration); err != nil {
 		return &nodev1.EvacResponse{}, err
 	}
-	return &nodev1.EvacResponse{}, ns.setMigrationFailed(ctx, req.PodInfo.ContainerName, migration)
+	return &nodev1.EvacResponse{}, ns.setMigrationFailed(ctx, migration, req.PodInfo.ContainerName)
 }
 
 func (ns *nodeService) local(host string) bool {
