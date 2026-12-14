@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/containerd/containerd/v2/cmd/containerd/server/config"
+	"github.com/pelletier/go-toml/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -59,6 +60,29 @@ version = 2
 `
 	configV3 = `
 version = 3
+`
+	// configV4 is the start of the config written by containerd 2.3 on
+	// DigitalOcean Kubernetes 1.37 nodes.
+	configV4 = `version = 4
+root = '/var/lib/containerd'
+state = '/run/containerd'
+temp = ''
+disabled_plugins = []
+required_plugins = []
+oom_score = 0
+imports = ['/etc/containerd/conf.d/*.toml']
+
+[debug]
+  level = ''
+  format = ''
+  log_trace_id = false
+
+[plugins]
+  [plugins.'io.containerd.cri.v1.images']
+    snapshotter = 'overlayfs'
+    disable_snapshot_annotations = true
+    discard_unpacked_layers = false
+    max_concurrent_downloads = 3
 `
 	configWithOptPlugin = `
 version = 2
@@ -117,6 +141,11 @@ func TestConfigureContainerd(t *testing.T) {
 		},
 		"v3 config": {
 			containerdConfig: configV3,
+			runtime:          runtimeContainerd,
+			expectedRestart:  true,
+		},
+		"v4 config": {
+			containerdConfig: configV4,
 			runtime:          runtimeContainerd,
 			expectedRestart:  true,
 		},
@@ -204,6 +233,7 @@ func TestConfigureContainerd(t *testing.T) {
 				assert.NotEmpty(zeropodConfig)
 				t.Log(string(zeropodConfig))
 				assert.Contains(conf.Imports, zeropodTomlName)
+				assertZeropodRuntimeConfigured(t, tc.containerdConfig, zeropodConfig)
 			}
 
 			assert.NotEmpty(backupConfig)
@@ -233,4 +263,34 @@ func setupTestConfig(t *testing.T, tc testConfig) string {
 		require.NoError(t, backupContainerdConfig(configFile.Name()))
 	}
 	return configFile.Name()
+}
+
+// assertZeropodRuntimeConfigured checks that the zeropod runtime config is
+// written under the CRI plugin key matching the version of the containerd
+// config it is imported into. Version 3 and later use the split CRI plugins.
+func assertZeropodRuntimeConfigured(t *testing.T, containerdConfig string, zeropodConfig []byte) {
+	t.Helper()
+	var mainConfig struct {
+		Version int `toml:"version"`
+	}
+	require.NoError(t, toml.Unmarshal([]byte(containerdConfig), &mainConfig))
+
+	var runtimeConfig struct {
+		Version int            `toml:"version"`
+		Plugins map[string]any `toml:"plugins"`
+	}
+	require.NoError(t, toml.Unmarshal(zeropodConfig, &runtimeConfig))
+
+	criPlugin := "io.containerd.grpc.v1.cri"
+	if mainConfig.Version >= 3 {
+		criPlugin = "io.containerd.cri.v1.runtime"
+		assert.Equal(t, 3, runtimeConfig.Version)
+	}
+	cri, ok := runtimeConfig.Plugins[criPlugin].(map[string]any)
+	require.True(t, ok, "zeropod runtime not configured under %s", criPlugin)
+	containerd, ok := cri["containerd"].(map[string]any)
+	require.True(t, ok)
+	runtimes, ok := containerd["runtimes"].(map[string]any)
+	require.True(t, ok)
+	assert.Contains(t, runtimes, "zeropod")
 }
