@@ -99,8 +99,8 @@ network-lock skip
   %s
 
   [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.zeropod.options]
-    # use systemd cgroup by default
-    SystemdCgroup = true
+    # use the same cgroup driver as the default runtime
+    SystemdCgroup = %t
 `
 	configVersion2 = "version = 2"
 	runtimeConfig  = `
@@ -110,8 +110,8 @@ network-lock skip
   %s
 
   [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.zeropod.options]
-    # use systemd cgroup by default
-    SystemdCgroup = true
+    # use the same cgroup driver as the default runtime
+    SystemdCgroup = %t
 `
 )
 
@@ -396,7 +396,7 @@ func configureContainerdv2(ctx context.Context, runtime containerRuntime, contai
 		optPath = containerdOptPath
 	}
 
-	if err := writeZeropodRuntimeConfig(containerdConfig, optPath, existingOpt, conf.Version); err != nil {
+	if err := writeZeropodRuntimeConfig(containerdConfig, optPath, existingOpt, conf.Version, defaultRuntimeSystemdCgroup(conf)); err != nil {
 		return false, err
 	}
 
@@ -450,6 +450,11 @@ func configureContainerdv1(ctx context.Context, runtime containerRuntime, contai
 		optPath = containerdOptPath
 	}
 
+	conf := &config.Config{}
+	if err := config.LoadConfig(ctx, containerdConfig, conf); err != nil {
+		return false, fmt.Errorf("loading containerd config: %w", err)
+	}
+
 	annotations, err := annotationsToml()
 	if err != nil {
 		return false, err
@@ -458,6 +463,7 @@ func configureContainerdv1(ctx context.Context, runtime containerRuntime, contai
 		cfg, runtimeConfig,
 		strings.TrimSuffix(optPath, "/"),
 		annotations,
+		defaultRuntimeSystemdCgroup(conf),
 	); err != nil {
 		return false, err
 	}
@@ -551,7 +557,7 @@ func backupContainerdConfig(containerdConfig string) error {
 	return copyConfig(containerdConfig, containerdConfig+configBackupSuffix)
 }
 
-func writeZeropodRuntimeConfig(containerdConfig, optPath string, existingOpt bool, version int) error {
+func writeZeropodRuntimeConfig(containerdConfig, optPath string, existingOpt bool, version int, systemdCgroup bool) error {
 	zeropodRuntimeConfig := fmt.Sprintf("%s\n%s", configVersion2, runtimeConfig)
 	if version == 3 {
 		zeropodRuntimeConfig = runtimeConfigV3
@@ -565,6 +571,7 @@ func writeZeropodRuntimeConfig(containerdConfig, optPath string, existingOpt boo
 		zeropodRuntimeConfig,
 		strings.TrimSuffix(optPath, "/"),
 		annotations,
+		systemdCgroup,
 	)
 	if !existingOpt {
 		zeropodRuntimeConfig = zeropodRuntimeConfig + fmt.Sprintf(optPlugin, optPath)
@@ -573,6 +580,43 @@ func writeZeropodRuntimeConfig(containerdConfig, optPath string, existingOpt boo
 		return fmt.Errorf("writing zeropod runtime config: %w", err)
 	}
 	return nil
+}
+
+// defaultRuntimeSystemdCgroup returns the SystemdCgroup option of the default
+// CRI runtime, as the zeropod runtime has to use the same cgroup driver as
+// the kubelet. Some distributions, such as DigitalOcean Kubernetes, use
+// cgroupfs. It defaults to true if the option is not set.
+func defaultRuntimeSystemdCgroup(conf *config.Config) bool {
+	for _, plugin := range []string{"io.containerd.cri.v1.runtime", "io.containerd.grpc.v1.cri"} {
+		cri, ok := conf.Plugins[plugin].(map[string]any)
+		if !ok {
+			continue
+		}
+		containerd, ok := cri["containerd"].(map[string]any)
+		if !ok {
+			continue
+		}
+		name, ok := containerd["default_runtime_name"].(string)
+		if !ok || name == "" {
+			name = "runc"
+		}
+		runtimes, ok := containerd["runtimes"].(map[string]any)
+		if !ok {
+			continue
+		}
+		runtime, ok := runtimes[name].(map[string]any)
+		if !ok {
+			continue
+		}
+		options, ok := runtime["options"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if systemdCgroup, ok := options["SystemdCgroup"].(bool); ok {
+			return systemdCgroup
+		}
+	}
+	return true
 }
 
 func annotationsToml() (string, error) {
