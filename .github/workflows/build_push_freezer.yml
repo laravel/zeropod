@@ -12,6 +12,7 @@ env:
 
 jobs:
   push_to_registry:
+    if: github.repository == 'laravel/zeropod'
     name: Push Docker images
     runs-on: ubuntu-latest
     permissions: {}

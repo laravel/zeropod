@@ -6,6 +6,7 @@ on:
 
 jobs:
   cleanup:
+    if: github.repository == 'laravel/zeropod'
     runs-on: ubuntu-latest
     permissions:
       packages: write

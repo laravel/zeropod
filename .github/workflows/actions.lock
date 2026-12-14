@@ -27,6 +27,12 @@ workflows:
         - 'docker/login-action@65b78e6e13532edd9afa3aa52ac7964289d1a9c1'
         - 'docker/metadata-action@9ec57ed1fcdbf14dcef7dfbe97b2010124a938b7'
         - 'docker/setup-buildx-action@v2.10.0'
+    '.github/workflows/build_push_ghcr.yml':
+        - 'actions/checkout@v6.0.2'
+        - 'docker/build-push-action@v4.2.1'
+        - 'docker/login-action@65b78e6e13532edd9afa3aa52ac7964289d1a9c1'
+        - 'docker/metadata-action@9ec57ed1fcdbf14dcef7dfbe97b2010124a938b7'
+        - 'docker/setup-buildx-action@v2.10.0'
     '.github/workflows/ci.yml':
         - 'actions/checkout@v6.0.2'
         - 'actions/setup-go@v4.3.0'
