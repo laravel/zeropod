@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 
+	bootapi "github.com/containerd/containerd/api/runtime/bootstrap/v1"
 	"github.com/containerd/containerd/api/types"
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/manager"
 	"github.com/containerd/containerd/v2/pkg/shim"
@@ -22,37 +23,37 @@ func main() {
 	if attachActivator() {
 		return
 	}
-	shim.Run(context.Background(), newCompatManager())
+	shim.RunShim(context.Background(), newCompatManager())
 }
 
-// compatManager is a wrapper around [shim.Manager] that allows us to control
+// compatManager is a wrapper around [shim.Shim] that allows us to control
 // the task API version. This makes it possible to use the containerd v2 shim
 // with containerd 1.7.
 type compatManager struct {
-	mgr shim.Manager
+	mgr shim.Shim
 }
 
 func (cm compatManager) Name() string {
 	return cm.mgr.Name()
 }
 
-func (cm compatManager) Start(ctx context.Context, id string, opts shim.StartOpts) (shim.BootstrapParams, error) {
-	params, err := cm.mgr.Start(ctx, id, opts)
+func (cm compatManager) Start(ctx context.Context, params *bootapi.BootstrapParams) (*bootapi.BootstrapResult, error) {
+	result, err := cm.mgr.Start(ctx, params)
 	if err != nil {
-		return params, err
+		return result, err
 	}
 	// TODO: would be nice to detect the containerd version and set 3 for 2.0+.
 	// So far it looks like this is not possible. Since containerd v2 works with
 	// task v2 right now, this is not a big issue.
-	params.Version = 2
+	result.Version = 2
 	path, err := filepath.Abs("address")
 	if err != nil {
-		return params, err
+		return result, err
 	}
-	if err := shimv1.WriteAddress(path, params.Address); err != nil {
-		return params, err
+	if err := shimv1.WriteAddress(path, result.Address); err != nil {
+		return result, err
 	}
-	return params, err
+	return result, err
 }
 
 func (cm compatManager) Stop(ctx context.Context, id string) (shim.StopStatus, error) {
@@ -64,7 +65,7 @@ func (cm compatManager) Info(ctx context.Context, optionsR io.Reader) (*types.Ru
 	return info, err
 }
 
-func newCompatManager() shim.Manager {
+func newCompatManager() shim.Shim {
 	return &compatManager{mgr: manager.NewShimManager(zshim.RuntimeName)}
 }
 

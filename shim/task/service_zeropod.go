@@ -23,6 +23,7 @@ import (
 	runcC "github.com/containerd/go-runc"
 	"github.com/containerd/log"
 	"github.com/containerd/ttrpc"
+	oomv2 "github.com/laravel/zeropod/shim/task/oom2"
 	"github.com/moby/sys/userns"
 
 	"github.com/containerd/typeurl/v2"
@@ -57,6 +58,7 @@ func NewZeropodService(ctx context.Context, publisher shim.Publisher, sd shutdow
 		events:               make(chan any, 128),
 		ec:                   make(chan runcC.Exit, 32),
 		cg1oom:               ep,
+		cg2oom:               oomv2.New(),
 		publisher:            publisher,
 		shutdown:             sd,
 		containers:           make(map[string]*runc.Container),
@@ -579,7 +581,12 @@ func (w *wrapper) oomWatch(ctx context.Context, container *runc.Container) {
 			}
 		}
 
-		if err := container.OOMWatch(ctx, w.oomEvent); err != nil {
+		// a restored container gets a new process, so the watcher of the
+		// previous one has to go before watching the new one.
+		if err := w.cg2oom.Stop(container.ID); err != nil {
+			log.G(ctx).WithError(err).WithField("container_id", container.ID).Debug("stopping previous oom watcher")
+		}
+		if err := w.cg2oom.Add(container.ID, container.Pid(), w.oomEvent); err != nil {
 			log.G(ctx).WithError(err).WithField("container_id", container.ID).Error("failed to watch oom events")
 		}
 	}
