@@ -1,0 +1,13 @@
+# DigitalOcean Kubernetes nodes already configure containerd's opt plugin at
+# /opt/containerd, so the installer puts the shim there. The manager has to
+# mount the same directory to find the shim config.
+resources:
+  - ../production
+patches:
+  - path: daemonset.yaml
+  - patch: |-
+      - op: add
+        path: /spec/template/spec/initContainers/0/args/-
+        value: -host-opt-path=/opt/containerd
+    target:
+      kind: DaemonSet
