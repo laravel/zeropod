@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -23,12 +24,26 @@ func main() {
 	if attachActivator() {
 		return
 	}
+	var legacy *legacyStart
+	if isStart(os.Args[1:]) {
+		var err error
+		if legacy, err = prepareStart(os.Args[1:], os.Stdin); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %s", zshim.RuntimeName, err)
+			os.Exit(1)
+		}
+	}
 	shim.RunShim(context.Background(), newCompatManager())
+	if legacy != nil {
+		if err := legacy.finish(); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %s", zshim.RuntimeName, err)
+			os.Exit(1)
+		}
+	}
 }
 
 // compatManager is a wrapper around [shim.Shim] that allows us to control
-// the task API version. This makes it possible to use the containerd v2 shim
-// with containerd 1.7.
+// the task API version. Together with legacyStart, this makes it possible to
+// use the containerd v2 shim with containerd 1.7.
 type compatManager struct {
 	mgr shim.Shim
 }

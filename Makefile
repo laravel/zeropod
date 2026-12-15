@@ -36,7 +36,7 @@ install-manager: build-manager
 	kubectl --context kind-kind -n zeropod-system delete pods -l app.kubernetes.io/name=zeropod-node
 
 build:
-	CGO_ENABLED=0 GOARCH=$(GOARCH) GOOS=linux go build -ldflags '${SHIM_LDFLAGS}' -tags ${SHIM_TAGS} -o containerd-shim-zeropod-v2 cmd/shim/main.go
+	CGO_ENABLED=0 GOARCH=$(GOARCH) GOOS=linux go build -ldflags '${SHIM_LDFLAGS}' -tags ${SHIM_TAGS} -o containerd-shim-zeropod-v2 ./cmd/shim
 
 logs:
 	docker exec kind-worker journalctl -fu containerd & docker exec kind-worker2 journalctl -fu containerd
