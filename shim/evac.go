@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/containerd/containerd/api/types"
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/process"
 	runcC "github.com/containerd/go-runc"
 	"github.com/containerd/log"
@@ -18,7 +21,6 @@ import (
 	"github.com/laravel/zeropod/activator"
 	nodev1 "github.com/laravel/zeropod/api/node/v1"
 	v1 "github.com/laravel/zeropod/api/shim/v1"
-	"github.com/prometheus/procfs"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -141,26 +143,22 @@ func (c *Container) evac(ctx context.Context) error {
 		select {
 		case <-time.After(evacTimeout):
 			cancelCheckpoint()
-			// unfortunately, cancelling the context does not really abort the
-			// lazy checkpointing. To do that we simply connect to the page
-			// server and send some garbage data so it will cancel.
-			// TODO: maybe there is some graceful abort command we can send to the page server?
-			conn, err := net.Dial("unix", nodev1.LazyPagesSocket(c.ID()))
-			if err != nil {
-				return fmt.Errorf("timeout checkpointing container: dialing page server: %w", err)
+			if err := abortPageServer(c.ID()); err != nil {
+				return fmt.Errorf("timeout checkpointing container: %w", err)
 			}
-			//nolint:errcheck
-			defer conn.Close()
-			if _, err := conn.Write([]byte("abort")); err != nil {
-				return fmt.Errorf("timeout checkpointing container: writing to page server: %w", err)
-			}
-
 			return fmt.Errorf("timeout checkpointing container")
 		case err := <-errChan:
 			return fmt.Errorf("failed checkpointing: %w", err)
 		case <-lazyStarted:
 			log.G(ctx).Info("successful started lazy checkpointing")
-			c.prepareMigrateData(ctx)
+			if err := c.prepareMigrateData(); err != nil {
+				abortEvac(ctx, nodeClient, evacReq)
+				cancelCheckpoint()
+				if abortErr := abortPageServer(c.ID()); abortErr != nil {
+					log.G(ctx).WithError(abortErr).Error("aborting lazy checkpoint failed")
+				}
+				return err
+			}
 
 			log.G(ctx).Infof("making evac request with image ID: %s", c.ID())
 			evacReq.MigrationInfo.PausedAt = timestamppb.New(pausedAt)
@@ -174,6 +172,29 @@ func (c *Container) evac(ctx context.Context) error {
 			log.G(ctx).Info("done case")
 			return nil
 		}
+	}
+}
+
+// abortPageServer sends garbage to the page server as cancelling the context
+// does not abort a lazy checkpoint.
+// TODO: maybe there is some graceful abort command we can send to the page server?
+func abortPageServer(containerID string) error {
+	conn, err := net.Dial("unix", nodev1.LazyPagesSocket(containerID))
+	if err != nil {
+		return fmt.Errorf("dialing page server: %w", err)
+	}
+	//nolint:errcheck
+	defer conn.Close()
+	if _, err := conn.Write([]byte("abort")); err != nil {
+		return fmt.Errorf("writing to page server: %w", err)
+	}
+	return nil
+}
+
+// abortEvac only logs errors as the restore side times out eventually anyway.
+func abortEvac(ctx context.Context, nodeClient nodev1.NodeService, evacReq *nodev1.EvacRequest) {
+	if _, err := nodeClient.AbortEvac(ctx, evacReq); err != nil {
+		log.G(ctx).WithError(err).Error("aborting evac failed")
 	}
 }
 
@@ -238,38 +259,35 @@ func (c *Container) evacScaledDown(ctx context.Context) error {
 
 	// container has been restored in the meantime, abort the evac
 	if !c.ScaledDown() {
-		if _, err := nodeClient.AbortEvac(ctx, evacReq); err != nil {
-			// if this fails, the restore will just take a bit longer to fail
-			// (migration servers timeout) so log it and move on
-			log.G(ctx).WithError(err).Error("aborting evac failed")
-		}
+		abortEvac(ctx, nodeClient, evacReq)
 		return fmt.Errorf("aborting evac as container was restored in the meantime")
 	}
 
-	c.prepareMigrateData(ctx)
+	if err := c.prepareMigrateData(); err != nil {
+		abortEvac(ctx, nodeClient, evacReq)
+		return err
+	}
 	if _, err := nodeClient.Evac(ctx, evacReq); err != nil {
 		return fmt.Errorf("requesting evac: %w", err)
 	}
 	return nil
 }
 
-func (c *Container) prepareMigrateData(ctx context.Context) {
+func (c *Container) prepareMigrateData() error {
 	if c.cfg.DisableMigrateData {
-		return
+		return nil
 	}
-	// for now we allow this to fail and continue with the migration since
-	// it could be unreliable and is not strictly required to migrate
-	// (although this depends on the application).
-	if err := moveUpperDirToImage(c.ID()); err != nil {
-		log.G(ctx).Errorf("adding container data to image: %s", err)
+	if err := moveUpperDirToImage(c.ID(), c.rootfs); err != nil {
+		return fmt.Errorf("adding container data to image: %w", err)
 	}
+	return nil
 }
 
-// moveUpperDirToImage finds the overlayfs upper directory of the container and
-// moves it to the snapshot upper dir to be transferred by the evac. Only call
-// this once the container is either stopped or frozen.
-func moveUpperDirToImage(containerID string) error {
-	upper, err := findUpperDir(containerID)
+// moveUpperDirToImage finds the upper directory of the container and moves it
+// to the snapshot upper dir to be transferred by the evac. Only call this once
+// the container is either stopped or frozen.
+func moveUpperDirToImage(containerID string, rootfs []*types.Mount) error {
+	upper, err := upperDir(rootfs)
 	if err != nil {
 		return fmt.Errorf("finding upper storage dir: %w", err)
 	}
@@ -281,14 +299,43 @@ func moveUpperDirToImage(containerID string) error {
 	return renameAllSubDirs(upper, to)
 }
 
-// MoveImageToUpperDir does the same as moveUpperDirToImage but in reverse
-func MoveImageToUpperDir(containerID, imageDir string) error {
-	upper, err := findUpperDir(containerID)
+// MoveImageToUpperDir does the same as moveUpperDirToImage but in reverse.
+// Call it before the rootfs is mounted.
+func MoveImageToUpperDir(imageDir string, rootfs []*types.Mount) error {
+	// nothing to restore if the container has not been migrated or the
+	// image does not contain any data.
+	if imageDir == "" {
+		return nil
+	}
+	from := filepath.Join(imageDir, nodev1.UpperSuffix)
+	if _, err := os.Stat(from); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+
+	upper, err := upperDir(rootfs)
 	if err != nil {
 		return fmt.Errorf("finding upper storage dir: %w", err)
 	}
 
-	return renameAllSubDirs(filepath.Join(imageDir, nodev1.UpperSuffix), upper)
+	if err := renameAllSubDirs(from, upper); err != nil {
+		if clearErr := clearDir(upper); clearErr != nil {
+			return errors.Join(err, fmt.Errorf("clearing upper dir: %w", clearErr))
+		}
+		return err
+	}
+	return nil
+}
+
+func clearDir(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, e := range entries {
+		errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
+	}
+	return errors.Join(errs...)
 }
 
 func renameAllSubDirs(from, to string) error {
@@ -305,31 +352,37 @@ func renameAllSubDirs(from, to string) error {
 	return errors.Join(errs...)
 }
 
-func findUpperDir(containerID string) (string, error) {
-	p, err := procfs.NewFS("/proc")
-	if err != nil {
-		return "", fmt.Errorf("new procfs: %w", err)
+// upperDir returns the writable directory of the container from the rootfs
+// mounts returned by the snapshotter.
+func upperDir(rootfs []*types.Mount) (string, error) {
+	if len(rootfs) == 0 {
+		return "", errors.New("no rootfs mounts")
 	}
-
-	proc, err := p.Self()
-	if err != nil {
-		return "", fmt.Errorf("getting process info: %w", err)
-	}
-
-	mountInfo, err := proc.MountInfo()
-	if err != nil {
-		return "", fmt.Errorf("getting mount info: %w", err)
-	}
-
-	for _, mount := range mountInfo {
-		if strings.Contains(mount.MountPoint, containerID) {
-			if v, ok := mount.SuperOptions["upperdir"]; ok {
-				return v, nil
+	m := rootfs[len(rootfs)-1]
+	var dir string
+	switch path.Base(m.Type) {
+	case "overlay":
+		for _, opt := range m.Options {
+			if v, ok := strings.CutPrefix(opt, "upperdir="); ok {
+				dir = v
 			}
 		}
+		if dir == "" {
+			return "", errors.New("overlay rootfs mount has no upperdir option")
+		}
+	case "bind":
+		if len(rootfs) != 1 {
+			return "", fmt.Errorf("unsupported bind rootfs with %d mounts", len(rootfs))
+		}
+		dir = m.Source
+	default:
+		return "", fmt.Errorf("unsupported rootfs mount type %q", m.Type)
 	}
-
-	return "", fmt.Errorf("upper dir not found for container %s", containerID)
+	// templated paths are only resolved when mounting
+	if strings.Contains(dir, "{{") {
+		return "", fmt.Errorf("unsupported templated upper dir %q", dir)
+	}
+	return dir, nil
 }
 
 func (c *Container) startConnectionDrain() {
