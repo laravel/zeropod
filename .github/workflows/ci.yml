@@ -14,12 +14,12 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v4.3.0
         with:
-          go-version: "1.26"
+          go-version: "1.27"
 
       - uses: dominikh/staticcheck-action@v1.4.0
         with:
           install-go: false
-          version: "2026.2.1"
+          version: "2026.2.2"
 
   golangci:
     name: lint
@@ -33,7 +33,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v4.3.0
         with:
-          go-version: "1.26"
+          go-version: "1.27"
 
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9.3.0
@@ -52,7 +52,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v4.3.0
         with:
-          go-version: "1.26"
+          go-version: "1.27"
 
       - name: test
         run: sudo --preserve-env make test
@@ -73,7 +73,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v4.3.0
         with:
-          go-version: "1.26"
+          go-version: "1.27"
 
       - name: Install protoc-gen-go
         run: |
@@ -119,7 +119,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v4.3.0
         with:
-          go-version: "1.26"
+          go-version: "1.27"
 
       - name: e2e
         run: make test-e2e

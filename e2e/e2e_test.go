@@ -128,10 +128,8 @@ func TestE2E(t *testing.T) {
 				containerNamesAnnotation("c1,c3"),
 				portsAnnotation("c1=8080;c3=8082"),
 				readinessProbe(&corev1.Probe{
-					ProbeHandler: corev1.ProbeHandler{
-						HTTPGet: &corev1.HTTPGetAction{
-							Port: intstr.FromInt(8082),
-						},
+					HTTPGet: &corev1.HTTPGetAction{
+						Port: intstr.FromInt(8082),
 					},
 				}, 2),
 			),
@@ -184,10 +182,8 @@ func TestE2E(t *testing.T) {
 				livenessProbe(&corev1.Probe{
 					InitialDelaySeconds: 5,
 					PeriodSeconds:       1,
-					ProbeHandler: corev1.ProbeHandler{
-						HTTPGet: &corev1.HTTPGetAction{
-							Port: intstr.FromInt(80),
-						},
+					HTTPGet: &corev1.HTTPGetAction{
+						Port: intstr.FromInt(80),
 					},
 				}),
 			),
@@ -204,10 +200,8 @@ func TestE2E(t *testing.T) {
 				livenessProbe(&corev1.Probe{
 					InitialDelaySeconds: 5,
 					PeriodSeconds:       1,
-					ProbeHandler: corev1.ProbeHandler{
-						TCPSocket: &corev1.TCPSocketAction{
-							Port: intstr.FromInt(80),
-						},
+					TCPSocket: &corev1.TCPSocketAction{
+						Port: intstr.FromInt(80),
 					},
 				}),
 			),
@@ -225,12 +219,10 @@ func TestE2E(t *testing.T) {
 				livenessProbe(&corev1.Probe{
 					InitialDelaySeconds: 3,
 					PeriodSeconds:       1,
-					ProbeHandler: corev1.ProbeHandler{
-						HTTPGet: &corev1.HTTPGetAction{
-							Port: intstr.FromInt(80),
-							// ensures probe request is bigger than 1024 bytes
-							Path: "/" + strings.Repeat("a", 1025),
-						},
+					HTTPGet: &corev1.HTTPGetAction{
+						Port: intstr.FromInt(80),
+						// ensures probe request is bigger than 1024 bytes
+						Path: "/" + strings.Repeat("a", 1025),
 					},
 				}),
 			),
@@ -471,10 +463,8 @@ func TestE2E(t *testing.T) {
 			agnContainer("agn", 8080),
 			livenessProbe(&corev1.Probe{
 				PeriodSeconds: 1,
-				ProbeHandler: corev1.ProbeHandler{
-					HTTPGet: &corev1.HTTPGetAction{
-						Port: intstr.FromInt(8080),
-					},
+				HTTPGet: &corev1.HTTPGetAction{
+					Port: intstr.FromInt(8080),
 				},
 			}),
 		)

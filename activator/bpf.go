@@ -324,11 +324,9 @@ func tcxLinkPath(pid int, ifaceName string, attach ebpf.AttachType) string {
 
 func (bpf *BPF) attachQdisc(iface *net.Interface) error {
 	qdisc := &netlink.GenericQdisc{
-		QdiscAttrs: netlink.QdiscAttrs{
-			LinkIndex: iface.Index,
-			Handle:    netlink.MakeHandle(0xffff, 0),
-			Parent:    netlink.HANDLE_CLSACT,
-		},
+		LinkIndex: iface.Index,
+		Handle:    netlink.MakeHandle(0xffff, 0),
+		Parent:    netlink.HANDLE_CLSACT,
 		QdiscType: "clsact",
 	}
 
@@ -338,12 +336,10 @@ func (bpf *BPF) attachQdisc(iface *net.Interface) error {
 	bpf.qdiscs = append(bpf.qdiscs, qdisc)
 
 	ingress := netlink.BpfFilter{
-		FilterAttrs: netlink.FilterAttrs{
-			LinkIndex: iface.Index,
-			Parent:    netlink.HANDLE_MIN_INGRESS,
-			Handle:    1,
-			Protocol:  unix.ETH_P_ALL,
-		},
+		LinkIndex:    iface.Index,
+		Parent:       netlink.HANDLE_MIN_INGRESS,
+		Handle:       1,
+		Protocol:     unix.ETH_P_ALL,
 		Fd:           bpf.objs.TcRedirectIngress.FD(),
 		Name:         bpf.objs.TcRedirectIngress.String(),
 		DirectAction: true,

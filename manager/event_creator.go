@@ -76,10 +76,8 @@ func (ec *EventCreator) Handle(ctx context.Context, status *v1.ContainerStatus, 
 		instance = os.Getenv(nodev1.NodeNameEnvKey)
 	}
 	return ec.client.Create(ctx, &corev1.Event{
-		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: eventNamePrefix,
-			Namespace:    pod.Namespace,
-		},
+		GenerateName:   eventNamePrefix,
+		Namespace:      pod.Namespace,
 		Reason:         reason,
 		EventTime:      metav1.NewMicroTime(status.EventTime.AsTime()),
 		FirstTimestamp: metav1.NewTime(status.EventTime.AsTime()),

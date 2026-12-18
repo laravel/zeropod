@@ -14,7 +14,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -285,10 +284,8 @@ func newMigratePod(nodeName, runtimeClassName string, phase shimv1.ContainerPhas
 
 func newTestMigration(podTemplateHash string) *v1.Migration {
 	return &v1.Migration{
-		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: "sourcepod-",
-			Namespace:    "default",
-		},
+		GenerateName: "sourcepod-",
+		Namespace:    "default",
 		Spec: v1.MigrationSpec{
 			SourcePod:       "sourcepod",
 			SourceNode:      "sourcenode",
@@ -335,7 +332,7 @@ func setPhase(pod *corev1.Pod, phase corev1.PodPhase) *corev1.Pod {
 }
 
 func ensureNode(t *testing.T, kube client.Client, nodeName string) {
-	if err := kube.Create(t.Context(), &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}); err != nil {
+	if err := kube.Create(t.Context(), &corev1.Node{Name: nodeName}); err != nil {
 		if !errors.IsAlreadyExists(err) {
 			t.Fatal(err)
 		}

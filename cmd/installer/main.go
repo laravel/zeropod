@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/mldsa"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -30,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/retry"
 )
 
 var (
@@ -70,6 +74,11 @@ const (
 	configBackupSuffix          = ".original"
 	templateSuffix              = ".tmpl"
 	caSecretName                = "ca-cert"
+	caNextCertKey               = "next.crt"
+	caNextKeyKey                = "next.key"
+	caBundleKey                 = "ca-bundle.crt"
+	caNextBefore                = 365 * 24 * time.Hour
+	caPromoteBefore             = 182 * 24 * time.Hour
 	criuConfig                  = `tcp-close
 skip-in-flight
 network-lock skip
@@ -700,15 +709,14 @@ func runUninstall(ctx context.Context, client kubernetes.Interface, runtime cont
 func loadTLSCA(ctx context.Context, client kubernetes.Interface) error {
 	// TODO: do not hardcode
 	namespace := "zeropod-system"
-	secret, err := client.CoreV1().Secrets(namespace).Get(ctx, caSecretName, metav1.GetOptions{})
+	now := time.Now()
+	secret, err := ensureTLSCA(ctx, client, namespace, now)
 	if err != nil {
-		if !kerrors.IsNotFound(err) {
-			return err
-		}
-		secret, err = generateTLSCA(ctx, client, namespace)
-		if err != nil {
-			return err
-		}
+		return err
+	}
+	bundle, err := trustBundle(secret.Data, now)
+	if err != nil {
+		return err
 	}
 	if err := os.WriteFile("/tls/ca.crt", secret.Data[corev1.TLSCertKey], 0600); err != nil {
 		return err
@@ -716,41 +724,131 @@ func loadTLSCA(ctx context.Context, client kubernetes.Interface) error {
 	if err := os.WriteFile("/tls/ca.key", secret.Data[corev1.TLSPrivateKeyKey], 0600); err != nil {
 		return err
 	}
+	if err := os.WriteFile("/tls/ca-bundle.crt", bundle, 0600); err != nil {
+		return err
+	}
 
 	return nil
 }
 
+// ensureTLSCA returns the CA secret, creating or rotating it if needed. Updates
+// are based on the resourceVersion of the secret, so when multiple nodes race,
+// only the first one wins and the others re-evaluate based on its result.
+func ensureTLSCA(ctx context.Context, client kubernetes.Interface, namespace string, now time.Time) (*corev1.Secret, error) {
+	var secret *corev1.Secret
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var err error
+		secret, err = client.CoreV1().Secrets(namespace).Get(ctx, caSecretName, metav1.GetOptions{})
+		if kerrors.IsNotFound(err) {
+			secret, err = generateTLSCA(ctx, client, namespace)
+		}
+		if err != nil {
+			return err
+		}
+		data, reason, err := rotateTLSCA(secret.Data, now)
+		if err != nil || data == nil {
+			return err
+		}
+		updated := secret.DeepCopy()
+		updated.Data = data
+		updated, err = client.CoreV1().Secrets(namespace).Update(ctx, updated, metav1.UpdateOptions{})
+		if err != nil {
+			return err
+		}
+		log.Printf("%s in secret %s/%s", reason, namespace, caSecretName)
+		secret = updated
+		return nil
+	})
+	return secret, err
+}
+
+// rotateTLSCA returns the new data of the CA secret and the reason for the
+// change, or nil if no change is needed. Before the signing CA expires, a
+// next CA is added to the trust bundle and later promoted to the signing CA,
+// so pods get a chance to trust it before it is used.
+func rotateTLSCA(data map[string][]byte, now time.Time) (map[string][]byte, string, error) {
+	current, err := tls.X509KeyPair(data[corev1.TLSCertKey], data[corev1.TLSPrivateKeyKey])
+	if err != nil {
+		return nil, "", fmt.Errorf("parsing CA secret: %w", err)
+	}
+	if key, ok := current.PrivateKey.(*mldsa.PrivateKey); !ok || key.PublicKey().Parameters() != node.KeyParameters() {
+		newData, err := newTLSCAData()
+		return newData, fmt.Sprintf("replaced CA with a new %s CA", node.KeyParameters()), err
+	}
+
+	remaining := current.Leaf.NotAfter.Sub(now)
+	_, hasNext := data[caNextCertKey]
+	switch {
+	case hasNext && remaining < caPromoteBefore:
+		bundle, err := trustBundle(data, now)
+		if err != nil {
+			return nil, "", err
+		}
+		return map[string][]byte{
+			corev1.TLSCertKey:       data[caNextCertKey],
+			corev1.TLSPrivateKeyKey: data[caNextKeyKey],
+			caBundleKey:             bundle,
+		}, "promoted next CA to signing CA", nil
+	case remaining <= 0:
+		newData, err := newTLSCAData()
+		return newData, "replaced expired CA", err
+	case !hasNext && remaining < caNextBefore:
+		cert, key, err := newCA()
+		if err != nil {
+			return nil, "", err
+		}
+		newData := maps.Clone(data)
+		newData[caNextCertKey] = cert
+		newData[caNextKeyKey] = key
+		newData[caBundleKey], err = trustBundle(newData, now)
+		if err != nil {
+			return nil, "", err
+		}
+		return newData, "added next CA to trust bundle", nil
+	}
+	return nil, "", nil
+}
+
+// trustBundle returns all CA certificates of the secret data that are not
+// expired yet.
+func trustBundle(data map[string][]byte, now time.Time) ([]byte, error) {
+	var bundle []byte
+	seen := map[string]bool{}
+	for _, key := range []string{corev1.TLSCertKey, caNextCertKey, caBundleKey} {
+		rest := data[key]
+		for {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				break
+			}
+			if block.Type != "CERTIFICATE" || seen[string(block.Bytes)] {
+				continue
+			}
+			cert, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				return nil, fmt.Errorf("parsing CA certificate in %s: %w", key, err)
+			}
+			if cert.NotAfter.Before(now) {
+				continue
+			}
+			seen[string(block.Bytes)] = true
+			bundle = append(bundle, pem.EncodeToMemory(block)...)
+		}
+	}
+	return bundle, nil
+}
+
 func generateTLSCA(ctx context.Context, client kubernetes.Interface, namespace string) (*corev1.Secret, error) {
-	ca, err := node.GenCert(nil, nil)
+	data, err := newTLSCAData()
 	if err != nil {
 		return nil, err
 	}
-
-	certOut := new(bytes.Buffer)
-	if err := pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: ca.Certificate[0]}); err != nil {
-		return nil, fmt.Errorf("failed to write data to cert: %w", err)
-	}
-
-	privBytes, err := x509.MarshalPKCS8PrivateKey(ca.PrivateKey)
-	if err != nil {
-		return nil, fmt.Errorf("unable to marshal private key: %w", err)
-	}
-
-	keyOut := new(bytes.Buffer)
-	if err := pem.Encode(keyOut, &pem.Block{Type: "PRIVATE KEY", Bytes: privBytes}); err != nil {
-		return nil, fmt.Errorf("failed to write data to key: %w", err)
-	}
-
 	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      caSecretName,
-			Namespace: namespace,
-		},
-		Data: map[string][]byte{
-			corev1.TLSCertKey:       certOut.Bytes(),
-			corev1.TLSPrivateKeyKey: keyOut.Bytes(),
-		},
-		Type: corev1.SecretTypeTLS,
+		Name:      caSecretName,
+		Namespace: namespace,
+		Data:      data,
+		Type:      corev1.SecretTypeTLS,
 	}
 	secret, err = client.CoreV1().Secrets(namespace).Create(ctx, secret, metav1.CreateOptions{})
 	if kerrors.IsAlreadyExists(err) {
@@ -758,6 +856,32 @@ func generateTLSCA(ctx context.Context, client kubernetes.Interface, namespace s
 	}
 
 	return secret, err
+}
+
+func newTLSCAData() (map[string][]byte, error) {
+	cert, key, err := newCA()
+	if err != nil {
+		return nil, err
+	}
+	return map[string][]byte{
+		corev1.TLSCertKey:       cert,
+		corev1.TLSPrivateKeyKey: key,
+		caBundleKey:             cert,
+	}, nil
+}
+
+func newCA() ([]byte, []byte, error) {
+	ca, err := node.GenCert(nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	privBytes, err := x509.MarshalPKCS8PrivateKey(ca.PrivateKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to marshal private key: %w", err)
+	}
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Certificate[0]})
+	key := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privBytes})
+	return cert, key, nil
 }
 
 func linkTar(opt string) error {

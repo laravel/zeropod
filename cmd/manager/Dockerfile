@@ -1,6 +1,6 @@
 ARG CRIU_IMAGE=docker.io/laravelphp/zeropod-criu:v4.2.1
 
-FROM --platform=$BUILDPLATFORM golang:1.26 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27 AS builder
 
 WORKDIR /workspace
 COPY go.mod go.mod
@@ -15,7 +15,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -ldflags "-s -w" -a -o 
 FROM ${CRIU_IMAGE} AS criu
 # the manager runs criu lazy-pages, which needs libc so we can't use the static
 # image here
-FROM gcr.io/distroless/base-debian12
+FROM gcr.io/distroless/base-debian13
 COPY --from=builder /workspace/zeropod-manager /
 COPY --from=criu /bin /bin
 COPY --from=criu /lib /lib

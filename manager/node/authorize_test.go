@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -18,7 +17,7 @@ import (
 
 func testMigration(name, source, target, containerID string) *v1.Migration {
 	return &v1.Migration{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Name: name, Namespace: "default",
 		Spec: v1.MigrationSpec{
 			SourceNode: source,
 			TargetNode: target,
@@ -28,7 +27,7 @@ func testMigration(name, source, target, containerID string) *v1.Migration {
 }
 
 func testNodeWithKey(name, pin string) *corev1.Node {
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	node := &corev1.Node{Name: name}
 	if pin != "" {
 		node.Annotations = map[string]string{nodekey.Annotation: pin}
 	}

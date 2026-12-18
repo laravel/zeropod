@@ -20,7 +20,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -279,11 +278,9 @@ func (r podReconciler) newMigration(pod *corev1.Pod) (*v1.Migration, error) {
 		})
 	}
 	mig := &v1.Migration{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:       pod.Name,
-			Namespace:  pod.Namespace,
-			Finalizers: []string{checkpointCleanupFinalizer},
-		},
+		Name:       pod.Name,
+		Namespace:  pod.Namespace,
+		Finalizers: []string{checkpointCleanupFinalizer},
 		Spec: v1.MigrationSpec{
 			SourcePod:       pod.Name,
 			SourceNode:      pod.Spec.NodeName,
