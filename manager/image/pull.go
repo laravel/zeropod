@@ -13,6 +13,7 @@ import (
 	imagev1 "github.com/laravel/zeropod/api/image/v1"
 	"github.com/laravel/zeropod/manager/nodekey"
 	"github.com/mholt/archives"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -102,47 +103,91 @@ func extract(ctx context.Context, dst string, reader io.ReadCloser) error {
 	if err := os.MkdirAll(dst, os.ModePerm); err != nil {
 		return err
 	}
+	root, err := os.OpenRoot(dst)
+	if err != nil {
+		return err
+	}
+	//nolint:errcheck
+	defer root.Close()
+
 	return format.Extract(ctx, reader, func(ctx context.Context, f archives.FileInfo) error {
-		name := filepath.Join(dst, filepath.Clean(f.NameInArchive))
 		header, ok := f.Sys().(*tar.Header)
-		if f.IsDir() {
-			if err := os.MkdirAll(name, f.Mode()); err != nil {
-				return err
-			}
-			if err := os.Chmod(name, f.Mode()); err != nil {
-				return err
-			}
-			if !ok {
-				return nil
-			}
-			return os.Chown(name, int(header.Uid), int(header.Gid))
-		}
-
-		rc, err := f.Open()
-		if err != nil {
-			return err
-		}
-		//nolint:errcheck
-		defer rc.Close()
-
-		file, err := os.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, f.Mode())
-		if err != nil {
-			return err
-		}
-		//nolint:errcheck
-		defer file.Close()
-
-		if _, err := io.Copy(file, rc); err != nil {
-			return err
-		}
-
-		if err := os.Chmod(name, f.Mode()); err != nil {
-			return err
-		}
-
 		if !ok {
-			return nil
+			return fmt.Errorf("%s: missing tar header", f.NameInArchive)
 		}
-		return os.Chown(name, int(header.Uid), int(header.Gid))
+		name := filepath.Clean(f.NameInArchive)
+		if err := createEntry(root, name, header, f); err != nil {
+			return err
+		}
+		// chmod would follow the link and links have no mode of their own
+		if header.Typeflag != tar.TypeSymlink {
+			if err := root.Chmod(name, f.Mode()); err != nil {
+				return err
+			}
+		}
+		return root.Lchown(name, header.Uid, header.Gid)
 	})
+}
+
+// createEntry creates name with the type of the tar entry. The container
+// upper dir contains FIFOs, symlinks and overlay whiteouts (0:0 char devices),
+// which all have to keep their type for the restore and the overlay mount.
+func createEntry(root *os.Root, name string, header *tar.Header, f archives.FileInfo) error {
+	switch header.Typeflag {
+	case tar.TypeDir:
+		return root.MkdirAll(name, f.Mode().Perm())
+	case tar.TypeReg:
+		return writeFile(root, name, f)
+	case tar.TypeSymlink:
+		return root.Symlink(header.Linkname, name)
+	case tar.TypeFifo, tar.TypeChar, tar.TypeBlock:
+		return mknod(root, name, header)
+	default:
+		return fmt.Errorf("%s: unsupported tar entry type %q", name, header.Typeflag)
+	}
+}
+
+func writeFile(root *os.Root, name string, f archives.FileInfo) error {
+	rc, err := f.Open()
+	if err != nil {
+		return err
+	}
+	//nolint:errcheck
+	defer rc.Close()
+
+	file, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, f.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(file, rc); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
+}
+
+func mknod(root *os.Root, name string, header *tar.Header) error {
+	// os.Root has no mknod, so create it relative to the parent opened
+	// through the root.
+	dir, err := root.Open(filepath.Dir(name))
+	if err != nil {
+		return err
+	}
+	//nolint:errcheck
+	defer dir.Close()
+
+	mode := uint32(header.Mode & 0o7777)
+	switch header.Typeflag {
+	case tar.TypeFifo:
+		mode |= unix.S_IFIFO
+	case tar.TypeChar:
+		mode |= unix.S_IFCHR
+	case tar.TypeBlock:
+		mode |= unix.S_IFBLK
+	}
+	dev := unix.Mkdev(uint32(header.Devmajor), uint32(header.Devminor))
+	if err := unix.Mknodat(int(dir.Fd()), filepath.Base(name), mode, int(dev)); err != nil {
+		return fmt.Errorf("mknod %s: %w", name, err)
+	}
+	return nil
 }
