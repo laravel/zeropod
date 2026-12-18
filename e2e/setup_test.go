@@ -329,8 +329,12 @@ func deployNode(t testing.TB, ctx context.Context, c client.Client) error {
 
 	// wait for node pod to be running
 	nodePods := &corev1.PodList{}
-	require.NoError(t, c.List(ctx, nodePods, matchZeropodNodeLabels))
-	require.Equal(t, 2, len(nodePods.Items))
+	require.Eventually(t, func() bool {
+		if err := c.List(ctx, nodePods, matchZeropodNodeLabels); err != nil {
+			return false
+		}
+		return len(nodePods.Items) == 2
+	}, 30*time.Second, time.Second, "waiting for zeropod-node pods to be created")
 
 	for _, pod := range nodePods.Items {
 		require.Eventually(t, func() bool {
