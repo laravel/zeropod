@@ -346,49 +346,163 @@ func evictionCount(t *testing.T, reg *prometheus.Registry) float64 {
 }
 
 func TestRestoreCapacityMigrationFinal(t *testing.T) {
-	scheme := runtime.NewScheme()
-	assert.NoError(t, corev1.AddToScheme(scheme))
-	assert.NoError(t, v1.AddToScheme(scheme))
-	node := newNode("node", corev1.ResourceList{
-		corev1.ResourceCPU:    resource.MustParse("4"),
-		corev1.ResourceMemory: resource.MustParse("1Gi"),
-	})
-	pod := newPod("app1", corev1.ResourceList{
-		corev1.ResourceCPU:    resource.MustParse("1"),
-		corev1.ResourceMemory: resource.MustParse("2Gi"),
-	})
-	pod.Annotations = map[string]string{shimv1.MigrateAnnotationKey: "app1"}
-	pod.DeletionTimestamp = new(metav1.Now())
-	pod.Finalizers = []string{"test"}
-	migration := newMigration("")
-	migration.Status.Containers = []v1.MigrationContainerStatus{{
-		Name:      "app1",
-		Condition: v1.MigrationCondition{Phase: v1.MigrationPhaseUnclaimed},
-	}}
-	cap := capacity.NewNodeTracker(prometheus.NewRegistry(), "name", capacity.CPUThreshold(1.0), capacity.MemoryThreshold(1.0))
-	for name, q := range node.Status.Capacity {
-		cap.SetCapacity(name, q)
+	for _, phase := range []v1.MigrationPhase{
+		v1.MigrationPhaseUnclaimed,
+		v1.MigrationPhaseFailed,
+		v1.MigrationPhaseCompleted,
+	} {
+		t.Run(string(phase), func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			assert.NoError(t, corev1.AddToScheme(scheme))
+			assert.NoError(t, v1.AddToScheme(scheme))
+			node := newNode("node", corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("4"),
+				corev1.ResourceMemory: resource.MustParse("1Gi"),
+			})
+			pod := newPod("app1", corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("1"),
+				corev1.ResourceMemory: resource.MustParse("2Gi"),
+			})
+			pod.Annotations = map[string]string{shimv1.MigrateAnnotationKey: "app1"}
+			pod.DeletionTimestamp = new(metav1.Now())
+			pod.Finalizers = []string{"test"}
+			migration := newMigration("")
+			migration.Status.Containers = []v1.MigrationContainerStatus{{
+				Name:      "app1",
+				Condition: v1.MigrationCondition{Phase: phase},
+			}}
+			cap := capacity.NewNodeTracker(prometheus.NewRegistry(), "name", capacity.CPUThreshold(1.0), capacity.MemoryThreshold(1.0))
+			for name, q := range node.Status.Capacity {
+				cap.SetCapacity(name, q)
+			}
+			ns := &nodeService{
+				kube:     fake.NewClientBuilder().WithScheme(scheme).WithObjects(node, pod, migration).Build(),
+				nodeName: node.Name,
+				log:      slog.Default(),
+				cap:      cap,
+				timeouts: Timeouts{EvictionTimeout: time.Minute},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			resp, err := ns.RestoreCapacity(ctx, &nodev1.RestoreCapacityRequest{
+				PodInfo: &nodev1.PodInfo{
+					Name:          pod.Name,
+					Namespace:     pod.Namespace,
+					ContainerName: "app1",
+				},
+			})
+			assert.NoError(t, err)
+			assert.NoError(t, ctx.Err(), "should stop waiting once the migration is final")
+			assert.False(t, resp.Allowed)
+			assert.Empty(t, resp.RedirectAddr)
+		})
 	}
-	ns := &nodeService{
-		kube:     fake.NewClientBuilder().WithScheme(scheme).WithObjects(node, pod, migration).Build(),
-		nodeName: node.Name,
-		log:      slog.Default(),
-		cap:      cap,
-		timeouts: Timeouts{EvictionTimeout: time.Minute},
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	resp, err := ns.RestoreCapacity(ctx, &nodev1.RestoreCapacityRequest{
-		PodInfo: &nodev1.PodInfo{
-			Name:          pod.Name,
-			Namespace:     pod.Namespace,
-			ContainerName: "app1",
+}
+
+func TestRestoreCapacityTargetPodIPTimeout(t *testing.T) {
+	for name, tc := range map[string]struct {
+		parentTimeout  time.Duration
+		expectedFailed bool
+	}{
+		"eviction timeout fails migration": {
+			parentTimeout:  time.Minute,
+			expectedFailed: true,
 		},
-	})
-	assert.NoError(t, err)
-	assert.NoError(t, ctx.Err(), "should stop waiting once the migration is final")
-	assert.False(t, resp.Allowed)
-	assert.Empty(t, resp.RedirectAddr)
+		"cancelled request does not fail migration": {
+			parentTimeout:  50 * time.Millisecond,
+			expectedFailed: false,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			assert.NoError(t, corev1.AddToScheme(scheme))
+			assert.NoError(t, v1.AddToScheme(scheme))
+			node := newNode("node", corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("4"),
+				corev1.ResourceMemory: resource.MustParse("1Gi"),
+			})
+			pod := newPod("app1", corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("1"),
+				corev1.ResourceMemory: resource.MustParse("100Mi"),
+			})
+			pod.Annotations = map[string]string{shimv1.MigrateAnnotationKey: "app1,exporter"}
+			pod.DeletionTimestamp = new(metav1.Now())
+			pod.Finalizers = []string{"test"}
+			// claimed by a target pod that never gets an IP
+			migration := newRestoreMigration("foo", "hash", "app1", "app1-id", nil)
+			migration.Spec.Containers = append(migration.Spec.Containers, v1.MigrationContainer{Name: "exporter", ID: "exporter-id"})
+			migration.Claim("foo-target", "node2")
+			kube := fake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&v1.Migration{}).
+				WithObjects(node, pod, migration).Build()
+			ns := &nodeService{
+				kube:                kube,
+				nodeName:            node.Name,
+				log:                 slog.Default(),
+				cap:                 capacity.NewNoopTracker(),
+				denyDeletionRestore: true,
+				timeouts:            Timeouts{EvictionTimeout: 200 * time.Millisecond},
+			}
+			req := &nodev1.RestoreCapacityRequest{
+				PodInfo: &nodev1.PodInfo{
+					Name:          pod.Name,
+					Namespace:     pod.Namespace,
+					ContainerName: "app1",
+				},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), tc.parentTimeout)
+			defer cancel()
+			resp, err := ns.RestoreCapacity(ctx, req)
+			assert.NoError(t, err)
+			assert.False(t, resp.Allowed)
+			assert.Empty(t, resp.RedirectAddr)
+
+			got := &v1.Migration{}
+			require.NoError(t, kube.Get(t.Context(), client.ObjectKeyFromObject(migration), got))
+			for _, container := range []string{"app1", "exporter"} {
+				assert.Equal(t, tc.expectedFailed, migrationFailed(got, container), container)
+			}
+		})
+	}
+}
+
+func TestPrepareEvacMigrationFailed(t *testing.T) {
+	for name, tc := range map[string]struct {
+		claimed bool
+	}{
+		"unclaimed": {claimed: false},
+		"claimed":   {claimed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			assert.NoError(t, corev1.AddToScheme(scheme))
+			assert.NoError(t, v1.AddToScheme(scheme))
+			migration := withFailedContainer(newRestoreMigration("foo", "hash", "app1", "app1-id", nil), "app1")
+			if tc.claimed {
+				migration.Claim("foo-target", "node2")
+			}
+			kube := fake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&v1.Migration{}).
+				WithObjects(migration).Build()
+			ns := &nodeService{
+				kube:     kube,
+				nodeName: "node1",
+				log:      slog.Default(),
+				timeouts: Timeouts{MigrationClaim: time.Minute, MigrationReady: time.Minute},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			_, err := ns.PrepareEvac(ctx, &nodev1.EvacRequest{
+				PodInfo: &nodev1.PodInfo{Name: "foo", Namespace: "default", ContainerName: "app1"},
+			})
+			assert.ErrorIs(t, err, errMigrationFailed)
+			assert.NoError(t, ctx.Err())
+
+			got := &v1.Migration{}
+			require.NoError(t, kube.Get(t.Context(), client.ObjectKeyFromObject(migration), got))
+			assert.True(t, migrationFailed(got, "app1"), "failed phase should not be overwritten")
+		})
+	}
 }
 
 func TestRestore(t *testing.T) {
