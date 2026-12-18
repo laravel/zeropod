@@ -109,7 +109,7 @@ ttrpc:
 	--ttrpc_opt=paths=source_relative node.proto -I.
 
 grpc:
-	cd api/node/v1; protoc --go_out=. --go_opt=paths=source_relative \
+	cd api/image/v1; protoc --go_out=. --go_opt=paths=source_relative \
 	--go-grpc_out=. --go-grpc_opt=paths=source_relative image.proto -I.
 
 # to improve reproducibility of the bpf builds, we dump the vmlinux.h and

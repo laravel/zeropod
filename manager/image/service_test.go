@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	imagev1 "github.com/laravel/zeropod/api/image/v1"
 	nodev1 "github.com/laravel/zeropod/api/node/v1"
 	"github.com/laravel/zeropod/manager/image"
 	"github.com/laravel/zeropod/manager/node"
@@ -133,7 +134,7 @@ func TestPullImageSlowConsumer(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 
-	stream, err := nodev1.NewImageServiceClient(conn).PullImage(context.Background(), &nodev1.PullImageRequest{ImageId: testImageID})
+	stream, err := imagev1.NewImageServiceClient(conn).PullImage(context.Background(), &imagev1.PullImageRequest{ImageId: testImageID})
 	require.NoError(t, err)
 	total := 0
 	for i := 0; ; i++ {

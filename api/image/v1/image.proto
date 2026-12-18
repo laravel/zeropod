@@ -2,7 +2,10 @@ syntax = "proto3";
 
 package zeropod.node.v1;
 
-option go_package = "github.com/laravel/zeropod/api/node/v1/;v1";
+// Kept out of api/node/v1 so the shim, which imports that package, does not
+// link in gRPC. The proto package stays zeropod.node.v1 to keep the wire name
+// compatible between manager versions.
+option go_package = "github.com/laravel/zeropod/api/image/v1/;v1";
 
 // ImageService is served over gRPC instead of ttrpc as it relies on HTTP/2
 // flow control: ttrpc fails a stream if the receiver falls behind.
