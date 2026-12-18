@@ -12,9 +12,12 @@ import (
 	"github.com/containerd/cgroups/v3/cgroup1"
 	cgroupsv2 "github.com/containerd/cgroups/v3/cgroup2"
 	cgroupv2stats "github.com/containerd/cgroups/v3/cgroup2/stats"
+	eventstypes "github.com/containerd/containerd/api/events"
 	taskAPI "github.com/containerd/containerd/api/runtime/task/v3"
 	"github.com/containerd/containerd/api/types/task"
+	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/process"
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/runc"
+	"github.com/containerd/containerd/v2/core/events"
 	"github.com/containerd/containerd/v2/pkg/oom"
 	oomv1 "github.com/containerd/containerd/v2/pkg/oom/v1"
 	"github.com/containerd/containerd/v2/pkg/shim"
@@ -73,14 +76,13 @@ func NewZeropodService(ctx context.Context, publisher shim.Publisher, sd shutdow
 		exitChan:          reaper.Default.Subscribe(),
 		shimLog:           newShimLog(),
 	}
-
 	go w.processExits()
 
 	runcC.Monitor = reaper.Default
 	if err := w.initPlatform(); err != nil {
 		return nil, fmt.Errorf("failed to initialized platform behavior: %w", err)
 	}
-	go w.forward(ctx, publisher)
+	go w.forward(ctx, exitPublisher{Publisher: publisher, w: w})
 	sd.RegisterCallback(func(ctx context.Context) error {
 		w.mut.Lock()
 		defer w.mut.Unlock()
@@ -150,9 +152,7 @@ func (w *wrapper) Create(ctx context.Context, r *taskAPI.CreateTaskRequest) (_ *
 	}
 
 	w.setZeropodContainer(r.ID, zeropodContainer)
-	zeropodContainer.RegisterPreRestore(func() zshim.HandleStartedFunc {
-		return w.preRestore()
-	})
+	zeropodContainer.RegisterPreRestore(w.preRestore)
 
 	zeropodContainer.RegisterPostRestore(func(c *runc.Container, handleStarted zshim.HandleStartedFunc) {
 		w.postRestore(c, handleStarted)
@@ -496,24 +496,18 @@ func (w *wrapper) preventExit(cp containerProcess) bool {
 			log.G(ctx).Infof("not setting exited because process %v has been replaced by %v", cp.Process.Pid(), current.Pid())
 			return true
 		}
-
-		if initial != nil && (cp.Process.ID() == initial.ID() ||
-			(current != nil && cp.Process.ID() == current.ID())) {
-			initial.SetExited(0)
-		}
 	}
 
 	return false
 }
 
 // preRestore should be called before restoring as it calls preStart in the
-// task service to get the handleStarted closure.
-func (w *wrapper) preRestore() zshim.HandleStartedFunc {
+// task service to get the handleStarted closure. The returned cleanup has to
+// be called after handleStarted.
+func (w *wrapper) preRestore() (zshim.HandleStartedFunc, func()) {
 	w.lifecycleMu.Lock()
-	handleStarted, cleanup := w.preStart(nil)
-	w.lifecycleMu.Unlock()
-	defer cleanup()
-	return handleStarted
+	defer w.lifecycleMu.Unlock()
+	return w.preStart(nil)
 }
 
 // postRestore replaces the container in the task service. This is important
@@ -530,6 +524,33 @@ func (w *wrapper) postRestore(container *runc.Container, handleStarted zshim.Han
 	if handleStarted != nil {
 		handleStarted(container, p)
 	}
+}
+
+// exitPublisher propagates the exit of a restored process to the initial
+// process before publishing it. The runtime waits on the initial process, but
+// the task service only sets the restored process as exited. Every exit ends
+// up as a published TaskExit, including exits that happen before the restored
+// process is tracked as running, e.g. when it dies right after a restore.
+type exitPublisher struct {
+	shim.Publisher
+	w *wrapper
+}
+
+func (p exitPublisher) Publish(ctx context.Context, topic string, event events.Event) error {
+	if exit, ok := event.(*eventstypes.TaskExit); ok {
+		if zeropodContainer, ok := p.w.getZeropodContainer(exit.ContainerID); ok {
+			propagateExit(zeropodContainer.InitialProcess(), zeropodContainer.Process(), exit)
+		}
+	}
+	return p.Publisher.Publish(ctx, topic, event)
+}
+
+func propagateExit(initial, current process.Process, exit *eventstypes.TaskExit) {
+	if initial == nil || current == nil || current == initial ||
+		exit.ID != exit.ContainerID || current.Pid() != int(exit.Pid) {
+		return
+	}
+	initial.SetExited(int(exit.ExitStatus))
 }
 
 // cleanSandboxPin cleanes the eBPF pin path of the sandbox container.

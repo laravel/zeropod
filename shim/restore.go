@@ -120,7 +120,9 @@ func (c *Container) restore(ctx context.Context) (*runc.Container, process.Proce
 
 	var handleStarted HandleStartedFunc
 	if c.preRestore != nil {
-		handleStarted = c.preRestore()
+		var cleanup func()
+		handleStarted, cleanup = c.preRestore()
+		defer cleanup()
 	}
 
 	p, err := container.Process("")

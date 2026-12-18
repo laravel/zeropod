@@ -341,6 +341,54 @@ func TestE2E(t *testing.T) {
 		// exec and should test the deletion in the restored state.
 	})
 
+	t.Run("exit code", func(t *testing.T) {
+		pod := testPod(
+			scaleDownAfter(time.Hour),
+			terminationGracePeriod(time.Second),
+			addContainer("nginx", "nginx", []string{"sh", "-c", "nginx; sleep 2; exit 3"}, nil, 80),
+		)
+		cleanupPod := createPodAndWait(t, ctx, e2e.client, pod)
+		defer cleanupPod()
+		waitForExitCode(t, ctx, e2e.client, pod, 3)
+	})
+
+	t.Run("exit code after restore", func(t *testing.T) {
+		pod := testPod(
+			scaleDownAfter(5*time.Second),
+			terminationGracePeriod(time.Second),
+			addContainer("nginx", "nginx", []string{"sh", "-c",
+				"nginx; while [ ! -e /tmp/exit ]; do sleep 1; done; exit 3",
+			}, nil, 80),
+		)
+		cleanupPod := createPodAndWait(t, ctx, e2e.client, pod)
+		defer cleanupPod()
+		waitUntilScaledDown(t, ctx, e2e.client, pod)
+
+		_, _, err := podExec(e2e.cfg, pod, "touch /tmp/exit")
+		require.NoError(t, err)
+		waitForExitCode(t, ctx, e2e.client, pod, 3)
+	})
+
+	t.Run("restored process exits right away", func(t *testing.T) {
+		pod := testPod(
+			scaleDownAfter(5*time.Second),
+			terminationGracePeriod(time.Second),
+			disableCheckpointing(true),
+			addContainer("nginx", "nginx", []string{"sh", "-c",
+				`if [ -e /started ]; then exit 3; fi; touch /started; exec nginx -g "daemon off;"`,
+			}, nil, 80),
+		)
+		cleanupPod := createPodAndWait(t, ctx, e2e.client, pod)
+		// deleting the pod would hang if the runtime never sees the exit
+		defer cleanupPod()
+		waitUntilScaledDown(t, ctx, e2e.client, pod)
+
+		// restores the container but fails as the process is already gone
+		_, _, err := podExec(e2e.cfg, pod, "true")
+		require.Error(t, err)
+		waitForExitCode(t, ctx, e2e.client, pod, 3)
+	})
+
 	t.Run("logs after restore", func(t *testing.T) {
 		pod := testPod(scaleDownAfter(time.Second))
 		cleanupPod := createPodAndWait(t, ctx, e2e.client, pod)
