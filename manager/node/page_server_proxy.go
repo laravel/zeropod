@@ -10,12 +10,16 @@ import (
 	"os/exec"
 	"strconv"
 	"sync"
+	"sync/atomic"
+
+	"github.com/laravel/zeropod/manager/nodekey"
 )
 
 type criuLazyPages struct {
 	CheckpointPath string
 	Address        string
 	Port           int32
+	PeerPin        string
 }
 
 func (ns *nodeService) newCriuLazyPages(ctx context.Context, r criuLazyPages) error {
@@ -33,7 +37,7 @@ func (ns *nodeService) newCriuLazyPages(ctx context.Context, r criuLazyPages) er
 		"127.0.0.1:0",
 		net.JoinHostPort(r.Address, strconv.Itoa(int(r.Port))),
 		nil,
-		ns.tlsConfig,
+		nodekey.VerifyPeer(ns.tlsConfig, r.PeerPin),
 		ns.log,
 	)
 	pspContext, cancel := context.WithTimeout(context.Background(), ns.timeouts.PagesTransfer)
@@ -78,14 +82,15 @@ type pageServerProxy struct {
 	done                  chan struct{}
 	err                   error
 	listener              net.Listener
+	authorize             func(ctx context.Context, peerPin string) error
 }
 
 // newPageServerProxy returns a TCP proxy for use with a criu page server
 // listening on a local unix socket. As the page server is one-shot, the proxy
-// will automatically stop after the client has disconnected. Depending on the
-// passed in tlsListen/tlsBackend it will respectively listen for TLS or connect
-// to a TLS backend. A nil config means it will listen on plain TCP and connect
-// to a unix socket.
+// will automatically stop after the first authorized client has disconnected.
+// Depending on the passed in tlsListen/tlsBackend it will respectively listen
+// for TLS or connect to a TLS backend. A nil config means it will listen on
+// plain TCP and connect to a unix socket.
 func newPageServerProxy(addr, backendAddr string, tlsListen, tlsBackend *tls.Config, log *slog.Logger) *pageServerProxy {
 	psp := &pageServerProxy{
 		log:         log.WithGroup("page-server-proxy"),
@@ -142,46 +147,83 @@ func (p *pageServerProxy) Port() int {
 	return p.port
 }
 
+// accept keeps accepting until the first authorized connection claims the
+// proxy, so a client failing the handshake or authorization cannot use up the
+// one-shot page server. Handshakes run concurrently so a stalling client does
+// not block others.
 func (p *pageServerProxy) accept(ctx context.Context) {
 	defer func() { p.done <- struct{}{} }()
-	// as the page server is one-shot we only need to accept exactly once
-	conn, err := p.listener.Accept()
-	if err != nil {
-		if ctx.Err() != nil {
-			p.err = ctx.Err()
+	var claimed atomic.Bool
+	served := make(chan error, 1)
+	for {
+		conn, err := p.listener.Accept()
+		if err != nil {
+			if claimed.Load() {
+				p.err = <-served
+				return
+			}
+			if ctx.Err() != nil {
+				p.err = ctx.Err()
+				return
+			}
+			p.err = err
 			return
 		}
-		p.err = err
-		return
-	}
-
-	if err := p.HandleConn(ctx, conn); err != nil {
-		p.log.Info("handling request", "error", err)
-		p.err = err
+		go func() {
+			if err := p.authenticate(ctx, conn); err != nil {
+				p.log.Info("rejected page server client", "remote_addr", conn.RemoteAddr(), "error", err)
+				_ = conn.Close()
+				return
+			}
+			if !claimed.CompareAndSwap(false, true) {
+				_ = conn.Close()
+				return
+			}
+			_ = p.listener.Close()
+			err := p.forward(ctx, conn)
+			if err != nil {
+				p.log.Info("handling request", "error", err)
+			}
+			served <- err
+		}()
 	}
 }
 
-func (p *pageServerProxy) HandleConn(ctx context.Context, src net.Conn) error {
+func (p *pageServerProxy) authenticate(ctx context.Context, src net.Conn) error {
+	p.log.Info("handling page server proxy connection", "remote_addr", src.RemoteAddr())
+	conn, ok := src.(*tls.Conn)
+	if !ok {
+		return nil
+	}
+	if err := conn.HandshakeContext(ctx); err != nil {
+		return fmt.Errorf("error during handshake: %w", err)
+	}
+	p.log.Info("handshake complete", "tls_version", tls.VersionName(conn.ConnectionState().Version))
+	if p.authorize == nil {
+		return nil
+	}
+	peerPin, err := nodekey.PeerPin(conn.ConnectionState())
+	if err == nil {
+		err = p.authorize(ctx, peerPin)
+	}
+	if err != nil {
+		return fmt.Errorf("unauthorized page server client: %w", err)
+	}
+	p.log.Info("authorized page server client", "peer_key", peerPin)
+	return nil
+}
+
+func (p *pageServerProxy) forward(ctx context.Context, src net.Conn) error {
 	var target net.Conn
 	var err error
 	if p.tlsBackend != nil {
 		target, err = tls.Dial("tcp", p.backendAddr, p.tlsBackend)
-		if err != nil {
-			return fmt.Errorf("dialing target: %w", err)
-		}
 	} else {
 		target, err = net.Dial("unix", p.backendAddr)
-		if err != nil {
-			return fmt.Errorf("dialing target: %w", err)
-		}
 	}
-	p.log.Info("handling page server proxy connection", "remote_addr", src.RemoteAddr())
-	conn, ok := src.(*tls.Conn)
-	if ok {
-		if err := conn.HandshakeContext(ctx); err != nil {
-			return fmt.Errorf("error during handshake: %w", err)
-		}
-		p.log.Info("handshake complete", "tls_version", tls.VersionName(conn.ConnectionState().Version))
+	if err != nil {
+		_ = src.Close()
+		return fmt.Errorf("dialing target: %w", err)
 	}
 
 	if err := proxy(ctx, src, target); err != nil {

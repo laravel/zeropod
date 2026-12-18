@@ -1,0 +1,59 @@
+# RBAC can't scope migration writes of the zeropod-node service account, so
+# this policy narrows them down at admission time: migrations may only be
+# created by their source node, claimed for the node of the caller and
+# otherwise only modified by their source or target node. Only the source node
+# may change the migration servers.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: zeropod-migration-updates
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["runtime.zeropod.ctrox.dev"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["migrations", "migrations/status"]
+  matchConditions:
+    - name: zeropod-node-service-account
+      expression: request.userInfo.username == 'system:serviceaccount:zeropod-system:zeropod-node'
+  variables:
+    - name: callerNodes
+      expression: request.userInfo.?extra[?'authentication.kubernetes.io/node-name'].orValue([])
+    # sourceNode is immutable, so the old object is authoritative except on
+    # create. targetNode can only be claimed for the caller, see below.
+    - name: isSource
+      expression: >-
+        (request.operation == 'CREATE' ? object : oldObject).spec.?sourceNode.orValue('') in variables.callerNodes
+    - name: isTarget
+      expression: >-
+        (request.operation == 'DELETE' ? oldObject : object).spec.?targetNode.orValue('') in variables.callerNodes
+  validations:
+    - expression: >-
+        request.operation != 'CREATE' ||
+        (variables.isSource && object.spec.?targetNode.orValue('') == '')
+      message: zeropod-node may only create unclaimed migrations from the node it is running on
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        object.spec.?sourceNode.orValue('') == oldObject.spec.?sourceNode.orValue('')
+      message: the sourceNode of a migration is immutable
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        object.spec.?targetNode.orValue('') == oldObject.spec.?targetNode.orValue('') ||
+        (oldObject.spec.?targetNode.orValue('') == '' && object.spec.?targetNode.orValue('') in variables.callerNodes)
+      message: zeropod-node may only claim unclaimed migrations for the node it is running on
+    - expression: variables.isSource || variables.isTarget
+      message: zeropod-node may only modify migrations from or to the node it is running on
+    - expression: >-
+        request.operation != 'UPDATE' || variables.isSource ||
+        object.spec.?containers.orValue([]) == oldObject.spec.?containers.orValue([])
+      message: only the source node may change the containers of a migration
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: zeropod-migration-updates
+spec:
+  policyName: zeropod-migration-updates
+  validationActions: [Deny]

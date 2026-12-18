@@ -8,6 +8,7 @@ components:
   - ../migration-manager
   - ../capacity-request
   - ../reuseport-activator
+  - ../admission-policies
 images:
   - name: manager
     newName: docker.io/laravelphp/zeropod-manager

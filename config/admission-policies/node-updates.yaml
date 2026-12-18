@@ -1,0 +1,63 @@
+# RBAC can't scope node writes of the zeropod-node service account, so this
+# policy narrows them down at admission time: nodes may only be updated by the
+# manager running on that node and only the zeropod-relevant taints and the
+# node key annotation are allowed.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: zeropod-node-updates
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["nodes"]
+  matchConditions:
+    - name: zeropod-node-service-account
+      expression: request.userInfo.username == 'system:serviceaccount:zeropod-system:zeropod-node'
+  variables:
+    - name: taintKey
+      expression: "'zeropod.ctrox.dev/at-capacity'"
+    - name: taints
+      expression: object.spec.?taints.orValue([])
+    - name: oldTaints
+      expression: oldObject.spec.?taints.orValue([])
+    - name: keyAnnotation
+      expression: "'zeropod.ctrox.dev/node-key'"
+    - name: annotations
+      expression: object.metadata.?annotations.orValue({})
+    - name: oldAnnotations
+      expression: oldObject.metadata.?annotations.orValue({})
+  validations:
+    - expression: >-
+        object.metadata.name in
+        request.userInfo.?extra[?'authentication.kubernetes.io/node-name'].orValue([])
+      message: zeropod-node may only update the node it is running on
+    - expression: >-
+        variables.taints.filter(t, t.key != variables.taintKey) ==
+        variables.oldTaints.filter(t, t.key != variables.taintKey)
+      message: zeropod-node may only add or remove the zeropod.ctrox.dev/at-capacity taint
+    - expression: >-
+        variables.taints.all(t, t.key != variables.taintKey || t.effect == 'NoSchedule')
+      message: the zeropod.ctrox.dev/at-capacity taint must have effect NoSchedule
+    - expression: >-
+        object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({}) &&
+        object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([]) &&
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([]) &&
+        object.spec.?unschedulable.orValue(false) == oldObject.spec.?unschedulable.orValue(false)
+      message: zeropod-node may only change taints on nodes
+    - expression: >-
+        variables.annotations.all(k, k == variables.keyAnnotation ||
+          (k in variables.oldAnnotations && variables.oldAnnotations[k] == variables.annotations[k])) &&
+        variables.oldAnnotations.all(k, k == variables.keyAnnotation || k in variables.annotations)
+      message: zeropod-node may only change the zeropod.ctrox.dev/node-key annotation on nodes
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: zeropod-node-updates
+spec:
+  policyName: zeropod-node-updates
+  validationActions: [Deny]

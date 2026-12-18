@@ -13,15 +13,15 @@ import (
 )
 
 func TestPull(t *testing.T) {
-	addr, clientTLS, data := startImageService(t)
+	svc := startImageService(t)
 	dst := t.TempDir()
 
-	stats, err := image.NewClient(clientTLS).Pull(context.Background(), addr, testImageID, dst)
+	stats, err := image.NewClient(svc.clientTLS).Pull(context.Background(), svc.addr, svc.serverPin, testImageID, dst)
 	require.NoError(t, err)
 	assert.Greater(t, stats.TransferredBytes, testImageSize)
 	assert.NotZero(t, stats.Duration)
 
 	got, err := os.ReadFile(filepath.Join(dst, nodev1.SnapshotSuffix, "pages-1.img"))
 	require.NoError(t, err)
-	assert.Equal(t, data, got)
+	assert.Equal(t, svc.data, got)
 }
