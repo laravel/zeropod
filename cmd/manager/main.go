@@ -15,6 +15,7 @@ import (
 	goruntime "runtime"
 	"runtime/debug"
 	"syscall"
+	"time"
 
 	"github.com/laravel/zeropod/activator"
 	nodev1 "github.com/laravel/zeropod/api/node/v1"
@@ -59,6 +60,7 @@ var (
 	capacityEvictionThresholdCPU = flag.Float64("capacity-eviction-threshold-cpu", 1.0, "the threshold for cpu when capacity eviction starts. Overrides generic threshold.")
 	capacityEvictionThresholdMem = flag.Float64("capacity-eviction-threshold-memory", 1.0, "the threshold for memory when capacity eviction starts. Overrides generic threshold.")
 	capacitySystemMemory         = flag.Bool("capacity-system-memory", false, "use system memory instead of pod requests for capacity tracking")
+	capacityReservationTTL       = flag.Duration("capacity-restore-reservation-ttl", 3*time.Second, "how long the memory of an admitted restore is added to the system memory usage before it is expected to show up in it.")
 	denyDeletionRestore          = flag.Bool("deny-deletion-restore", false, "deny restoring containers of pods that are being deleted")
 
 	version   = ""
@@ -183,6 +185,7 @@ func main() {
 	trackerOpts := []capacity.TrackerOption{
 		capacity.CPUThreshold(cpuThreshold),
 		capacity.MemoryThreshold(memoryThreshold),
+		capacity.ReservationTTL(*capacityReservationTTL),
 	}
 	if *capacitySystemMemory {
 		cap = capacity.NewSystemMemoryTracker(registry, nodeName, trackerOpts...)

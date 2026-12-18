@@ -14,8 +14,8 @@ func TestNodeTracker(t *testing.T) {
 	tracker := NewNodeTracker(prometheus.NewRegistry(), "name", CPUThreshold(1.0), MemoryThreshold(1.0))
 	assert.Empty(t, tracker.Capacity(corev1.ResourceCPU))
 	assert.Empty(t, tracker.Capacity(corev1.ResourceMemory))
-	assert.Empty(t, tracker.Requested(corev1.ResourceCPU))
-	assert.Empty(t, tracker.Requested(corev1.ResourceMemory))
+	assert.Empty(t, tracker.Requested(corev1.ResourceCPU, ""))
+	assert.Empty(t, tracker.Requested(corev1.ResourceMemory, ""))
 
 	cpu, memory := resource.MustParse("8"), resource.MustParse("16Gi")
 	tracker.SetCapacity(corev1.ResourceCPU, cpu)
@@ -25,8 +25,8 @@ func TestNodeTracker(t *testing.T) {
 
 	tracker.SetRequested(corev1.ResourceCPU, cpu)
 	tracker.SetRequested(corev1.ResourceMemory, memory)
-	assert.Equal(t, cpu, tracker.Requested(corev1.ResourceCPU))
-	assert.Equal(t, memory, tracker.Requested(corev1.ResourceMemory))
+	assert.Equal(t, cpu, tracker.Requested(corev1.ResourceCPU, ""))
+	assert.Equal(t, memory, tracker.Requested(corev1.ResourceMemory, ""))
 }
 
 func TestTaint(t *testing.T) {

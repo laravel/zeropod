@@ -2,7 +2,12 @@ package node
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,11 +18,13 @@ import (
 	"github.com/laravel/zeropod/manager/capacity"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -614,4 +621,126 @@ func withFailedContainer(migration *v1.Migration, containerName string) *v1.Migr
 		status.Condition.Phase = v1.MigrationPhaseFailed
 	})
 	return migration
+}
+
+func TestRestoreCapacityBurst(t *testing.T) {
+	const restores = 5
+	for name, tc := range map[string]struct {
+		reservationTTL time.Duration
+		allowed        int
+	}{
+		// 6Gi used, 1.5Gi per restore and a limit of 10Gi: only two restores
+		// fit, but without reservations every request sees the same usage.
+		"without reservations": {reservationTTL: 0, allowed: restores},
+		"with reservations":    {reservationTTL: 15 * time.Second, allowed: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			memInfo := filepath.Join(t.TempDir(), "meminfo")
+			assert.NoError(t, os.WriteFile(memInfo, []byte(
+				"MemTotal:       10485760 kB\n"+
+					"MemFree:         1048576 kB\n"+
+					"MemAvailable:    4194304 kB\n"), 0o644))
+
+			scheme := runtime.NewScheme()
+			assert.NoError(t, corev1.AddToScheme(scheme))
+			assert.NoError(t, v1.AddToScheme(scheme))
+			node := newNode("node", corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("8"),
+				corev1.ResourceMemory: resource.MustParse("10Gi"),
+			})
+			objs := []client.Object{node}
+			for i := range restores {
+				pod := newPod("app", corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("10m"),
+					corev1.ResourceMemory: resource.MustParse("512Mi"),
+				})
+				pod.Name = fmt.Sprintf("app%d", i)
+				pod.UID = types.UID(pod.Name)
+				objs = append(objs, pod)
+			}
+			kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+			reg := prometheus.NewRegistry()
+			cap := capacity.NewSystemMemoryTracker(reg, "node",
+				capacity.CPUThreshold(1.0),
+				capacity.MemoryThreshold(1.0),
+				capacity.ReservationTTL(tc.reservationTTL),
+				capacity.MemInfoPath(memInfo),
+			)
+			cap.SetCapacity(corev1.ResourceCPU, resource.MustParse("8"))
+			ns := &nodeService{
+				kube:     kube,
+				nodeName: node.Name,
+				log:      slog.Default(),
+				cap:      cap,
+			}
+
+			var wg sync.WaitGroup
+			var allowed atomic.Int32
+			for i := range restores {
+				wg.Go(func() {
+					resp, err := ns.RestoreCapacity(t.Context(), &nodev1.RestoreCapacityRequest{
+						PodInfo: &nodev1.PodInfo{
+							Name:          fmt.Sprintf("app%d", i),
+							Namespace:     "default",
+							ContainerName: "app",
+						},
+						CheckpointMemoryBytes: 1536 << 20,
+					})
+					assert.NoError(t, err)
+					if resp.Allowed {
+						allowed.Add(1)
+					}
+				})
+			}
+			wg.Wait()
+			assert.Equal(t, tc.allowed, int(allowed.Load()))
+			assert.Equal(t, float64(restores-tc.allowed), evictionCount(t, reg))
+		})
+	}
+}
+
+func TestRestoreCapacityReservationIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		nextContainer string
+		wantAllowed   bool
+	}{
+		{"retry reuses the reservation", "percona", true},
+		{"another container needs its own reservation", "exporter", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Keep physical memory usage fixed. Exactly one 1 GiB restore fits.
+			memInfo := filepath.Join(t.TempDir(), "meminfo")
+			require.NoError(t, os.WriteFile(memInfo, []byte("MemTotal: 4194304 kB\nMemAvailable: 1048576 kB\n"), 0o600))
+			reg := prometheus.NewRegistry()
+			tracker := capacity.NewSystemMemoryTracker(reg, "node",
+				capacity.CPUThreshold(1), capacity.MemoryThreshold(1),
+				capacity.ReservationTTL(time.Minute), capacity.MemInfoPath(memInfo))
+			tracker.SetCapacity(corev1.ResourceCPU, resource.MustParse("4"))
+
+			resources := corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")}
+			pod := newPod("percona", resources)
+			pod.UID = "database-pod-uid"
+			pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{
+				Name: "exporter", Resources: corev1.ResourceRequirements{Requests: resources},
+			})
+			node := newNode("node", nil)
+			ns := &nodeService{
+				kube:     fake.NewClientBuilder().WithObjects(node, pod).Build(),
+				nodeName: node.Name, log: slog.Default(), cap: tracker,
+			}
+			req := &nodev1.RestoreCapacityRequest{
+				PodInfo:               &nodev1.PodInfo{Name: pod.Name, Namespace: pod.Namespace, ContainerName: "percona"},
+				CheckpointMemoryBytes: 1 << 30,
+			}
+			resp, err := ns.RestoreCapacity(t.Context(), req)
+			require.NoError(t, err)
+			require.True(t, resp.Allowed)
+
+			req.PodInfo.ContainerName = tc.nextContainer
+			resp, err = ns.RestoreCapacity(t.Context(), req)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantAllowed, resp.Allowed)
+		})
+	}
 }

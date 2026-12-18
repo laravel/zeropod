@@ -13,63 +13,87 @@ import (
 
 type SystemMemoryTracker struct {
 	Tracker
+	memInfoPath  string
+	reservations *reservations
 }
 
 // NewSystemMemoryTracker creates a [SystemMemoryTracker].
 func NewSystemMemoryTracker(reg prometheus.Registerer, name string, opts ...TrackerOption) Tracker {
-	return &SystemMemoryTracker{Tracker: NewNodeTracker(reg, name, opts...)}
+	cfg := &TrackerConfig{memInfoPath: "/proc/meminfo"}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+	return &SystemMemoryTracker{
+		Tracker:      NewNodeTracker(reg, name, opts...),
+		memInfoPath:  cfg.memInfoPath,
+		reservations: newReservations(cfg.reservationTTL),
+	}
 }
 
 // Capacity gets the memory capacity from the total node memory.
 func (m *SystemMemoryTracker) Capacity(name corev1.ResourceName) resource.Quantity {
 	if name == corev1.ResourceMemory {
-		return getTotalNodeMemory()
+		return m.totalNodeMemory()
 	}
 	return m.Tracker.Capacity(name)
 }
 
-// Requested gets memory requests from the current available system memory.
-func (m *SystemMemoryTracker) Requested(name corev1.ResourceName) resource.Quantity {
+// Requested gets memory requests from the current system memory usage plus
+// the memory reserved for admitted restores.
+func (m *SystemMemoryTracker) Requested(name corev1.ResourceName, except RestoreKey) resource.Quantity {
 	if name == corev1.ResourceMemory {
-		return getCurrentNodeMemoryUsage()
+		return m.requestedNodeMemory(except)
 	}
-	return m.Tracker.Requested(name)
+	return m.Tracker.Requested(name, except)
 }
 
 // SetCapacity sets the memory capacity to the total node memory.
 func (m *SystemMemoryTracker) SetCapacity(name corev1.ResourceName, q resource.Quantity) {
 	if name == corev1.ResourceMemory {
-		q = getTotalNodeMemory()
+		q = m.totalNodeMemory()
 	}
 	m.Tracker.SetCapacity(name, q)
 }
 
-// SetRequested sets memory requests to the current available system memory.
+// SetRequested sets memory requests to the current system memory usage plus
+// the memory reserved for admitted restores.
 func (m *SystemMemoryTracker) SetRequested(name corev1.ResourceName, q resource.Quantity) {
 	if name == corev1.ResourceMemory {
-		q = getCurrentNodeMemoryUsage()
+		q = m.requestedNodeMemory("")
 	}
 	m.Tracker.SetRequested(name, q)
+}
+
+// Reserve adds memory of an admitted restore to the requested memory until the
+// reservation TTL expires. The restore only allocates its memory after being
+// admitted, so without this every restore of a burst would be checked against
+// the same system memory usage.
+func (m *SystemMemoryTracker) Reserve(key RestoreKey, name corev1.ResourceName, q resource.Quantity) {
+	if name == corev1.ResourceMemory {
+		m.reservations.add(key, q.Value())
+		return
+	}
+	m.Tracker.Reserve(key, name, q)
 }
 
 func (m *SystemMemoryTracker) UseCheckpointMemory() bool {
 	return true
 }
 
-func getTotalNodeMemory() resource.Quantity {
-	memStats, err := sysMemoryStats()
+func (m *SystemMemoryTracker) totalNodeMemory() resource.Quantity {
+	memStats, err := sysMemoryStats(m.memInfoPath)
 	if err != nil {
 		return resource.Quantity{}
 	}
 	return *resource.NewQuantity(int64(memStats.totalBytes), resource.BinarySI)
 }
 
-func getCurrentNodeMemoryUsage() resource.Quantity {
-	memStats, err := sysMemoryStats()
+func (m *SystemMemoryTracker) requestedNodeMemory(except RestoreKey) resource.Quantity {
+	memStats, err := sysMemoryStats(m.memInfoPath)
 	if err != nil {
 		return resource.Quantity{}
 	}
-	return *resource.NewQuantity(int64(memStats.usedBytes), resource.BinarySI)
+	return *resource.NewQuantity(int64(memStats.usedBytes)+m.reservations.totalExcept(except), resource.BinarySI)
 }
 
 type sysMemory struct {
@@ -78,8 +102,8 @@ type sysMemory struct {
 	usedBytes      uint64
 }
 
-func sysMemoryStats() (*sysMemory, error) {
-	file, err := os.Open("/proc/meminfo")
+func sysMemoryStats(path string) (*sysMemory, error) {
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
