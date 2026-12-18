@@ -2,6 +2,7 @@
 package shim
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +18,7 @@ import (
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/process"
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/runc"
 	"github.com/containerd/containerd/v2/pkg/stdio"
+	"github.com/containerd/containerd/v2/pkg/sys/reaper"
 	"github.com/containerd/errdefs"
 	runcC "github.com/containerd/go-runc"
 	"github.com/containerd/log"
@@ -563,8 +564,8 @@ func (c *Container) getListeners(ports ...uint16) activator.Listeners {
 	}
 
 	if c.SkipStart() {
-		out, err := exec.Command(nodev1.NetinfoBinary, "-id", c.ID()).CombinedOutput()
-		if err != nil && !strings.Contains(err.Error(), "no child processes") {
+		out, err := execCombinedOutput(exec.Command(nodev1.NetinfoBinary, "-id", c.ID()))
+		if err != nil {
 			log.G(c.context).WithError(err).Errorf("calling %s: %s", nodev1.NetinfoBinary, out)
 		}
 	}
@@ -597,7 +598,7 @@ func (c *Container) startActivator(ctx context.Context, ports ...uint16) error {
 	if c.activator.Started() {
 		return nil
 	}
-	if err := c.activator.AttachExec(); err != nil {
+	if err := c.activator.AttachExec(execCombinedOutput); err != nil {
 		log.G(ctx).WithError(err).Error("failed to attach activator")
 		return err
 	}
@@ -677,4 +678,27 @@ func (c *Container) clearMetrics() {
 	c.metrics.RestoreErrors = 0
 	c.metrics.DryRunScaleDowns = 0
 	c.metrics.DryRunRestores = 0
+}
+
+// execCombinedOutput is like [exec.Cmd.CombinedOutput] but registers the
+// process with the shim reaper. The shim reaps all children on SIGCHLD, so a
+// plain cmd.Wait races with it and can fail with "waitid: no child processes",
+// losing the exit status. Only call this from within the shim process, as it
+// blocks until the reaper reports the exit.
+func execCombinedOutput(cmd *exec.Cmd) ([]byte, error) {
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	ec, err := reaper.Default.Start(cmd)
+	if err != nil {
+		return nil, err
+	}
+	status, err := reaper.Default.Wait(cmd, ec)
+	if err != nil {
+		return out.Bytes(), err
+	}
+	if status != 0 {
+		return out.Bytes(), fmt.Errorf("exit status %d", status)
+	}
+	return out.Bytes(), nil
 }
