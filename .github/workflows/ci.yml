@@ -94,7 +94,8 @@ jobs:
         run: make generate
 
       - name: go fix
-        run: go fix ./...
+        # skip copies of upstream containerd, see shim/task/doc.go
+        run: go fix $(go list ./... | grep -v '/shim/task/oom$')
 
       - name: check for diff
         run: git diff --exit-code

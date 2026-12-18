@@ -93,7 +93,7 @@ imports = [
 `
 )
 
-var containerdv1AlreadyConfigured = fullContainerdConfigV2 + fmt.Sprintf(runtimeConfig, "", "[]") + `
+var containerdv1AlreadyConfigured = fullContainerdConfigV2 + fmt.Sprintf(runtimeConfig, "", "pod_annotations = []") + `
 [plugins."io.containerd.internal.v1.opt"]
  path = "/opt/zeropod"
 `

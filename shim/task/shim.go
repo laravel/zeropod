@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 
+	bootapi "github.com/containerd/containerd/api/runtime/bootstrap/v1"
 	"github.com/containerd/containerd/v2/pkg/shim"
 	"github.com/containerd/containerd/v2/version"
 	"github.com/containerd/log"
@@ -33,7 +34,7 @@ func shimID() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("reading bootstrap.json: %w", err)
 	}
-	var params shim.BootstrapParams
+	var params bootapi.BootstrapResult
 	if err := json.Unmarshal(data, &params); err != nil {
 		return "", fmt.Errorf("unmarshalling bootstrap.json: %w", err)
 	}

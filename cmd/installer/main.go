@@ -87,7 +87,7 @@ network-lock skip
 [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.zeropod]
   runtime_type = "io.containerd.runc.v2"
   runtime_path = "%s/bin/containerd-shim-zeropod-v2"
-  pod_annotations = %s
+  %s
 
   [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.zeropod.options]
     # use systemd cgroup by default
@@ -98,7 +98,7 @@ network-lock skip
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.zeropod]
   runtime_type = "io.containerd.runc.v2"
   runtime_path = "%s/bin/containerd-shim-zeropod-v2"
-  pod_annotations = %s
+  %s
 
   [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.zeropod.options]
     # use systemd cgroup by default
@@ -441,10 +441,14 @@ func configureContainerdv1(ctx context.Context, runtime containerRuntime, contai
 		optPath = containerdOptPath
 	}
 
+	annotations, err := annotationsToml()
+	if err != nil {
+		return false, err
+	}
 	if _, err := fmt.Fprintf(
 		cfg, runtimeConfig,
 		strings.TrimSuffix(optPath, "/"),
-		annotationsToml(),
+		annotations,
 	); err != nil {
 		return false, err
 	}
@@ -544,10 +548,14 @@ func writeZeropodRuntimeConfig(containerdConfig, optPath string, existingOpt boo
 		zeropodRuntimeConfig = runtimeConfigV3
 	}
 
+	annotations, err := annotationsToml()
+	if err != nil {
+		return err
+	}
 	zeropodRuntimeConfig = fmt.Sprintf(
 		zeropodRuntimeConfig,
 		strings.TrimSuffix(optPath, "/"),
-		annotationsToml(),
+		annotations,
 	)
 	if !existingOpt {
 		zeropodRuntimeConfig = zeropodRuntimeConfig + fmt.Sprintf(optPlugin, optPath)
@@ -558,15 +566,16 @@ func writeZeropodRuntimeConfig(containerdConfig, optPath string, existingOpt boo
 	return nil
 }
 
-func annotationsToml() string {
+func annotationsToml() (string, error) {
 	var buf bytes.Buffer
 	enc := toml.NewEncoder(&buf)
-	enc.SetArraysMultiline(true)
 	enc.SetIndentSymbol("    ")
-	if err := enc.Encode(v1.ContainerdAnnotations); err != nil {
-		return "[]"
+	if err := enc.Encode(struct {
+		PodAnnotations []string `toml:"pod_annotations,multiline"`
+	}{v1.ContainerdAnnotations}); err != nil {
+		return "", fmt.Errorf("encoding pod annotations: %w", err)
 	}
-	return buf.String()
+	return strings.TrimSuffix(buf.String(), "\n"), nil
 }
 
 func restoreContainerdConfig(runtime containerRuntime, containerdConfigPath string) error {

@@ -75,10 +75,12 @@ func getListenersOfPID(ctx context.Context, pid int, closeFD bool, ignoredInodes
 		return nil, err
 	}
 
+	//lint:ignore SA1019 TODO: switch to netlink sock_diag
 	netTCP4, err := fs.NetTCP()
 	if err != nil {
 		return nil, err
 	}
+	//lint:ignore SA1019 TODO: switch to netlink sock_diag
 	netTCP6, err := fs.NetTCP6()
 	if err != nil {
 		return nil, err

@@ -1,4 +1,3 @@
-// Package task contains the zeropod containerd task service
 package task
 
 import (
@@ -32,6 +31,7 @@ import (
 	"github.com/laravel/zeropod/activator"
 	v1 "github.com/laravel/zeropod/api/shim/v1"
 	zshim "github.com/laravel/zeropod/shim"
+	oomv2 "github.com/laravel/zeropod/shim/task/oom"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -60,6 +60,7 @@ func NewZeropodService(ctx context.Context, publisher shim.Publisher, sd shutdow
 		events:               make(chan any, 128),
 		ec:                   make(chan runcC.Exit, 32),
 		cg1oom:               ep,
+		cg2oom:               oomv2.New(),
 		publisher:            publisher,
 		shutdown:             sd,
 		containers:           make(map[string]*runc.Container),
@@ -89,7 +90,6 @@ func NewZeropodService(ctx context.Context, publisher shim.Publisher, sd shutdow
 		for _, c := range w.zeropodContainers {
 			c.Stop(ctx)
 		}
-		close(w.events)
 		return nil
 	})
 
@@ -597,7 +597,12 @@ func (w *wrapper) oomWatch(ctx context.Context, container *runc.Container) {
 			}
 		}
 
-		if err := container.OOMWatch(ctx, w.oomEvent); err != nil {
+		// the scaled down process never reached handleProcessExit, so the
+		// watch of the cgroup the checkpoint destroyed is still registered.
+		if err := w.cg2oom.Stop(container.ID); err != nil {
+			log.G(ctx).WithError(err).WithField("container_id", container.ID).Error("failed to stop oom event watcher")
+		}
+		if err := w.cg2oom.Add(container.ID, container.Pid(), w.oomEvent); err != nil {
 			log.G(ctx).WithError(err).WithField("container_id", container.ID).Error("failed to watch oom events")
 		}
 	}
