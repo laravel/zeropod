@@ -73,6 +73,7 @@ type Container struct {
 	metrics          *v1.ContainerMetrics
 	runcVersion      string
 	lastConfigReload time.Time
+	restoreFailed    bool
 }
 
 func New(ctx context.Context, cfg *v1.Config, r *taskAPI.CreateTaskRequest, pt stdio.Platform, events chan *v1.ContainerStatus) (*Container, error) {
@@ -626,8 +627,8 @@ func (c *Container) restoreHandler(ctx context.Context) activator.RestoreHook {
 				log.G(ctx).Info("no capacity to restore, requests are being forwarded")
 				return 0, nil
 			}
-			// restore failed, this is currently unrecoverable, so we set the
-			// process to exited and let the runtime recreate it.
+			// restore failed unrecoverably, so we set the process to exited and
+			// let the runtime recreate it.
 			c.Process().SetExited(1)
 			c.InitialProcess().SetExited(1)
 			log.G(ctx).Errorf("error restoring container, exiting process: %s", err)
