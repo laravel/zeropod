@@ -463,7 +463,7 @@ func disableDataMigration() podOption {
 	})
 }
 
-const agnHostImage = "registry.k8s.io/e2e-test-images/agnhost:2.39"
+const agnHostImage = "registry.k8s.io/e2e-test-images/agnhost:2.61"
 
 func agnContainer(name string, port int) podOption {
 	return addContainer(
@@ -481,6 +481,8 @@ func addContainer(name, image string, command []string, args []string, ports ...
 			Image:   image,
 			Args:    args,
 			Command: command,
+			// always disable MPTCP since criu does not support it
+			Env: []corev1.EnvVar{{Name: "GODEBUG", Value: "multipathtcp=0"}},
 		}
 		for _, port := range ports {
 			container.Ports = append(container.Ports, corev1.ContainerPort{ContainerPort: int32(port)})
