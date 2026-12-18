@@ -65,7 +65,30 @@ func (act *Activator) listenWake(port uint16, network activator.Network, lg *lis
 	if err != nil {
 		return fmt.Errorf("wake listener: %w", err)
 	}
+	if err := act.addOwnInode(ln); err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("wake listener: %w", err)
+	}
 	lg.wake.ln = ln
+	return nil
+}
+
+func (act *Activator) addOwnInode(ln *net.TCPListener) error {
+	raw, err := ln.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var stat unix.Stat_t
+	var statErr error
+	if err := raw.Control(func(fd uintptr) {
+		statErr = unix.Fstat(int(fd), &stat)
+	}); err != nil {
+		return err
+	}
+	if statErr != nil {
+		return statErr
+	}
+	act.ownInodes = append(act.ownInodes, stat.Ino)
 	return nil
 }
 
@@ -80,13 +103,6 @@ func (act *Activator) attachWake(network activator.Network, lg *listenerGroup) e
 	if dupErr != nil {
 		return dupErr
 	}
-
-	var stat syscall.Stat_t
-	if err := syscall.Fstat(dupFd, &stat); err != nil {
-		_ = unix.Close(dupFd)
-		return err
-	}
-	act.wakeInodes = append(act.wakeInodes, stat.Ino)
 
 	lg.wake.file = os.NewFile(uintptr(dupFd), "wake")
 	go act.watchWake(lg.wake.file, network)
@@ -234,7 +250,7 @@ func (act *Activator) listenerFds(pid int) (activator.Listeners, bool, error) {
 			_ = ln.FD.Close()
 		}
 	}
-	listeners, err := activator.GetListenersOfPIDWithFD(act.log.Context, pid, act.wakeInodes...)
+	listeners, err := activator.GetListenersOfPIDWithFD(act.log.Context, pid, act.ports, act.ownInodes...)
 	if err != nil {
 		return nil, false, err
 	}

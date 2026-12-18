@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/containerd/cgroups/v3/cgroup2"
 	"github.com/containerd/log"
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/laravel/zeropod/activator"
@@ -377,8 +379,13 @@ func runApp(t *testing.T, port int, networks ...activator.Network) (*exec.Cmd, e
 	)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	cgroup := appCgroup(t)
+	//nolint:errcheck
+	defer cgroup.Close()
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags: syscall.CLONE_NEWPID,
+		Cloneflags:  syscall.CLONE_NEWPID,
+		UseCgroupFD: true,
+		CgroupFD:    int(cgroup.Fd()),
 	}
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -404,6 +411,21 @@ func runApp(t *testing.T, port int, networks ...activator.Network) (*exec.Cmd, e
 	<-ready
 	t.Logf("using pid %d", cmd.Process.Pid)
 	return cmd, nil
+}
+
+// appCgroup creates a cgroup below the test's own one, so the app gets its
+// own cgroup like a container and the activator doesn't find the test's
+// sockets when looking up the app's listeners.
+func appCgroup(t *testing.T) *os.File {
+	group, err := cgroup2.PidGroupPath(os.Getpid())
+	require.NoError(t, err)
+	dir, err := os.MkdirTemp(filepath.Join("/sys/fs/cgroup", group), "app-")
+	require.NoError(t, err)
+	// registered before the app's cleanup, so it runs after the app is gone
+	t.Cleanup(func() { _ = os.Remove(dir) })
+	f, err := os.Open(dir)
+	require.NoError(t, err)
+	return f
 }
 
 func listenAndServe(t *testing.T) {
