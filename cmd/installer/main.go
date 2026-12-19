@@ -553,7 +553,9 @@ func backupContainerdConfig(containerdConfig string) error {
 
 func writeZeropodRuntimeConfig(containerdConfig, optPath string, existingOpt bool, version int) error {
 	zeropodRuntimeConfig := fmt.Sprintf("%s\n%s", configVersion2, runtimeConfig)
-	if version == 3 {
+	// version 4 (containerd 2.3) only moved server settings into plugins, the
+	// CRI runtime config is the same as in version 3.
+	if version >= 3 {
 		zeropodRuntimeConfig = runtimeConfigV3
 	}
 
