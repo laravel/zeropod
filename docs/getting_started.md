@@ -32,6 +32,9 @@ kubectl apply -k https://github.com/laravel/zeropod/config/production
 
 # GKE:
 kubectl apply -k https://github.com/laravel/zeropod/config/gke
+
+# DigitalOcean Kubernetes:
+kubectl apply -k https://github.com/laravel/zeropod/config/doks
 ```
 
 > ⚠️⚠️⚠️ For k3s and rke2, the initial installation needs to restart the
