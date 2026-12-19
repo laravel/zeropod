@@ -18,6 +18,7 @@ import (
 
 	"github.com/containerd/containerd/v2/cmd/containerd/server/config"
 	"github.com/laravel/zeropod/manager/node"
+	"github.com/pelletier/go-toml/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -76,6 +77,18 @@ version = 2
 	configV3 = `
 version = 3
 `
+	configV3Cgroupfs = `
+version = 3
+
+[plugins.'io.containerd.cri.v1.runtime'.containerd]
+  default_runtime_name = 'runc'
+
+  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc]
+    runtime_type = 'io.containerd.runc.v2'
+
+    [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
+      SystemdCgroup = false
+`
 	configWithOptPlugin = `
 version = 2
 
@@ -109,7 +122,7 @@ imports = [
 `
 )
 
-var containerdv1AlreadyConfigured = fullContainerdConfigV2 + fmt.Sprintf(runtimeConfig, "", "pod_annotations = []") + `
+var containerdv1AlreadyConfigured = fullContainerdConfigV2 + fmt.Sprintf(runtimeConfig, "", "pod_annotations = []", true) + `
 [plugins."io.containerd.internal.v1.opt"]
  path = "/opt/zeropod"
 `
@@ -122,6 +135,9 @@ type testConfig struct {
 	newConfigSuffix        string
 	expectedOptPath        string
 	containerdv1           bool
+	// cgroupfs expects the zeropod runtime to use the cgroupfs driver
+	// (SystemdCgroup = false) like the default runtime of the config.
+	cgroupfs bool
 }
 
 func TestConfigureContainerd(t *testing.T) {
@@ -135,6 +151,12 @@ func TestConfigureContainerd(t *testing.T) {
 			containerdConfig: configV3,
 			runtime:          runtimeContainerd,
 			expectedRestart:  true,
+		},
+		"v3 config with cgroupfs": {
+			containerdConfig: configV3Cgroupfs,
+			runtime:          runtimeContainerd,
+			expectedRestart:  true,
+			cgroupfs:         true,
 		},
 		"with imports already defined": {
 			containerdConfig: configWithImports,
@@ -220,6 +242,7 @@ func TestConfigureContainerd(t *testing.T) {
 				assert.NotEmpty(zeropodConfig)
 				t.Log(string(zeropodConfig))
 				assert.Contains(conf.Imports, zeropodTomlName)
+				assertZeropodSystemdCgroup(t, zeropodConfig, !tc.cgroupfs)
 			}
 
 			assert.NotEmpty(backupConfig)
@@ -244,7 +267,7 @@ func setupTestConfig(t *testing.T, tc testConfig) string {
 
 	if tc.preCreateZeropodConfig {
 		if !tc.containerdv1 {
-			require.NoError(t, writeZeropodRuntimeConfig(configFile.Name(), tc.expectedOptPath, tc.expectedOptPath == "", 2))
+			require.NoError(t, writeZeropodRuntimeConfig(configFile.Name(), tc.expectedOptPath, tc.expectedOptPath == "", 2, true))
 		}
 		require.NoError(t, backupContainerdConfig(configFile.Name()))
 	}
@@ -389,4 +412,31 @@ func TestEnsureTLSCAConcurrentUpdate(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, raced)
 	assert.Equal(t, winner, secret.Data)
+}
+
+// assertZeropodSystemdCgroup checks the SystemdCgroup option of the zeropod
+// runtime in the written zeropod runtime config.
+func assertZeropodSystemdCgroup(t *testing.T, zeropodConfig []byte, systemdCgroup bool) {
+	t.Helper()
+	var cfg struct {
+		Plugins map[string]any `toml:"plugins"`
+	}
+	require.NoError(t, toml.Unmarshal(zeropodConfig, &cfg))
+	for _, plugin := range []string{"io.containerd.cri.v1.runtime", "io.containerd.grpc.v1.cri"} {
+		cri, ok := cfg.Plugins[plugin].(map[string]any)
+		if !ok {
+			continue
+		}
+		containerd, ok := cri["containerd"].(map[string]any)
+		require.True(t, ok)
+		runtimes, ok := containerd["runtimes"].(map[string]any)
+		require.True(t, ok)
+		zeropod, ok := runtimes["zeropod"].(map[string]any)
+		require.True(t, ok, "zeropod runtime missing")
+		options, ok := zeropod["options"].(map[string]any)
+		require.True(t, ok, "zeropod runtime options missing")
+		assert.Equal(t, systemdCgroup, options["SystemdCgroup"])
+		return
+	}
+	t.Fatal("no CRI plugin config found")
 }
